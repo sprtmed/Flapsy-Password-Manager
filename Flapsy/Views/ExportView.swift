@@ -4,6 +4,7 @@ struct ExportView: View {
     @EnvironmentObject var vault: VaultViewModel
     @Environment(\.theme) var theme
 
+    @State private var showGenerated = false
     @State private var selectedFormat: ExportService.ExportFormat = .encryptedBackup
 
     var body: some View {
@@ -46,6 +47,14 @@ struct ExportView: View {
             }
         }
         .padding(16)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            showGenerated = false
+        }
+        .task(id: showGenerated) {
+            guard showGenerated else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if !Task.isCancelled { showGenerated = false }
+        }
     }
 
     // MARK: - Format Row
@@ -53,6 +62,14 @@ struct ExportView: View {
     private func formatRow(_ format: ExportService.ExportFormat) -> some View {
         let isSelected = selectedFormat == format
         return Button(action: {
+            guard !vault.isExporting else { return }
+            if selectedFormat != format {
+                vault.exportMasterPassword = ""
+                vault.csvExportConfirmed = false
+                vault.exportPasswordInput = ""
+                vault.exportPasswordConfirm = ""
+                showGenerated = false
+            }
             selectedFormat = format
             vault.exportError = ""
         }) {
@@ -95,7 +112,8 @@ struct ExportView: View {
 
     private var encryptedBackupSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Set a password for this backup. You\u{2019}ll need it to restore.")
+            currentPasswordField
+            Text("Choose a separate password of at least \(PasswordPolicy.minimum) characters. Keep it outside Flapsy. It alone opens this backup.")
                 .font(.ui(11))
                 .foregroundColor(theme.textSecondary)
 
@@ -107,6 +125,10 @@ struct ExportView: View {
                         .padding(10)
                 }
                 SecureField("", text: $vault.exportPasswordInput)
+                    .accessibilityLabel("Export password")
+                    .onChange(of: vault.exportPasswordInput) { _, value in
+                        if value != vault.exportPasswordConfirm { showGenerated = false }
+                    }
                     .textFieldStyle(.plain)
                     .font(.ui(13))
                     .foregroundColor(theme.text)
@@ -127,6 +149,7 @@ struct ExportView: View {
                         .padding(10)
                 }
                 SecureField("", text: $vault.exportPasswordConfirm)
+                    .accessibilityLabel("Confirm export password")
                     .textFieldStyle(.plain)
                     .font(.ui(13))
                     .foregroundColor(theme.text)
@@ -138,6 +161,30 @@ struct ExportView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(theme.inputBorder, lineWidth: 1)
             )
+
+            Button(showGenerated ? "Hide generated phrase" : "Generate six random words") {
+                if showGenerated {
+                    showGenerated = false
+                } else {
+                    let words = EFFWordList.words
+                    let phrase = (0..<6).map { _ in
+                        words[GeneratorViewModel.secureRandomInt(upperBound: words.count)]
+                    }.joined(separator: "-")
+                    vault.exportPasswordInput = phrase
+                    vault.exportPasswordConfirm = phrase
+                    showGenerated = true
+                }
+            }
+            .font(.ui(11, weight: .semibold))
+            .buttonStyle(.hand)
+            .foregroundColor(theme.accentBlueLt)
+            if showGenerated && !vault.exportPasswordInput.isEmpty {
+                Text(vault.exportPasswordInput)
+                    .font(.mono(12))
+                    .foregroundColor(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .privacySensitive()
+            }
 
             // Password strength hint
             if !vault.exportPasswordInput.isEmpty {
@@ -164,7 +211,7 @@ struct ExportView: View {
                         .font(.ui(12, weight: .semibold))
                         .foregroundColor(theme.accentRed)
                 }
-                Text("All passwords, card numbers, CVVs, and notes will be saved as plaintext. Any app on your computer can read this file. Delete it immediately after use.")
+                Text("CSV contains plaintext passwords, one-time code secrets, cards and notes. Anyone with file access can read them. Avoid opening this file in a spreadsheet. Tasks and history are excluded.")
                     .font(.ui(11))
                     .foregroundColor(theme.accentYellow)
             }
@@ -193,31 +240,8 @@ struct ExportView: View {
                 }
                 .buttonStyle(.hand)
             } else {
-                // Step 2: Master password re-entry
-                Text("Enter your master password to confirm export.")
-                    .font(.ui(11))
-                    .foregroundColor(theme.textSecondary)
-
-                ZStack(alignment: .leading) {
-                    if vault.csvExportMasterPassword.isEmpty {
-                        Text("Master password")
-                            .font(.ui(13))
-                            .foregroundColor(theme.textMuted)
-                            .padding(10)
-                    }
-                    SecureField("", text: $vault.csvExportMasterPassword)
-                        .textFieldStyle(.plain)
-                        .font(.ui(13))
-                        .foregroundColor(theme.text)
-                        .padding(10)
-                }
-                .background(theme.inputBg)
-                .cornerRadius(8)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(theme.inputBorder, lineWidth: 1)
-                )
-                .onSubmit { vault.exportCSV() }
+                currentPasswordField
+                    .onSubmit { vault.exportCSV() }
 
                 // Action buttons
                 exportButtons {
@@ -228,6 +252,28 @@ struct ExportView: View {
     }
 
     // MARK: - Shared Buttons
+
+    private var currentPasswordField: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Confirm your identity")
+                .font(.ui(11, weight: .semibold))
+                .foregroundColor(theme.textSecondary)
+            ZStack(alignment: .leading) {
+                if vault.exportMasterPassword.isEmpty {
+                    Text("Current master password").foregroundColor(theme.textMuted)
+                }
+                SecureField("", text: $vault.exportMasterPassword)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("Current master password")
+            }
+                .font(.ui(13))
+                .foregroundColor(theme.text)
+                .padding(10)
+                .background(theme.inputBg)
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.inputBorder, lineWidth: 1))
+        }
+    }
 
     private func exportButtons(action: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {

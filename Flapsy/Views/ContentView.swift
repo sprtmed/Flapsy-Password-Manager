@@ -9,6 +9,19 @@ struct ContentView: View {
         settings.isDarkMode ? .dark : .light
     }
 
+    private func overlaySheet<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ZStack {
+            theme.dropBg
+                .ignoresSafeArea()
+            ScrollView {
+                content()
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.showImportPreview)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.showExportSheet)
+    }
+
     var body: some View {
         ZStack {
             theme.dropBg.ignoresSafeArea()
@@ -25,10 +38,46 @@ struct ContentView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Secret Key overlay (shown after vault creation or v1→v2 migration)
-            if vault.showSecretKey {
+            // The import flow is also available during initial setup.
+            if vault.isUnlocked && vault.showImportPreview {
+                overlaySheet { ImportPreviewView() }
+                    .zIndex(30)
+            }
+            if vault.isUnlocked && vault.showExportSheet {
+                overlaySheet { ExportView() }
+                    .zIndex(30)
+            }
+
+            if (vault.isUnlocked || vault.currentScreen == .setup) && !vault.securityNotice.isEmpty &&
+                !vault.showReauthPrompt && !vault.showSecretKey &&
+                !vault.showImportPreview && !vault.showExportSheet {
+                VStack {
+                    HStack {
+                        Text(vault.securityNotice)
+                            .font(.ui(12, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Dismiss") { vault.securityNotice = "" }
+                            .buttonStyle(.hand)
+                    }
+                    .foregroundColor(theme.text)
+                    .padding(12)
+                    .background(theme.cardBg)
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.accentYellow))
+                    .padding()
+                    Spacer()
+                }
+            }
+
+            if vault.isUnlocked && vault.showSecretKey {
                 SecretKeyOverlay()
-                    .transition(.opacity)
+                    .transition(.identity)
+                    .zIndex(40)
+            }
+            if vault.isUnlocked && vault.showReauthPrompt {
+                ReauthOverlay()
+                    .transition(.identity)
+                    .zIndex(41)
             }
 
             // "Save sachs.com to Goldman Sachs?" — non-modal, sits above the toast
@@ -74,7 +123,9 @@ struct ContentView: View {
         .frame(minWidth: 320, maxWidth: 420, minHeight: 480, maxHeight: 650)
         .environment(\.theme, theme)
         .font(.system(.body))
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.currentScreen)
+        .transaction { transaction in
+            if !vault.isUnlocked { transaction.disablesAnimations = true; transaction.animation = nil }
+        }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.toastMessage)
         // Animate the offer in; a reset on window reopen/lock removes it instantly
         .animation(vault.siteAliasOffer == nil ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: vault.siteAliasOffer)
@@ -167,20 +218,6 @@ struct VaultContainerView: View {
                 panelContent
             }
 
-            // Import preview overlay
-            if vault.showImportPreview {
-                overlaySheet {
-                    ImportPreviewView()
-                }
-            }
-
-            // Export overlay
-            if vault.showExportSheet {
-                overlaySheet {
-                    ExportView()
-                }
-            }
-
             // Item detail / edit — a full-window panel that slides in from the right,
             // covering the list (matches the design mockup).
             if vault.selectedItem != nil {
@@ -260,7 +297,7 @@ struct VaultContainerView: View {
         .onPreferenceChange(TaskMenuAnchorKey.self) { taskAnchors = $0 }
         .ignoresSafeArea(.container, edges: .top)
         .animation(.spring(response: 0.32, dampingFraction: 0.9), value: vault.selectedItemID)
-        .onChange(of: vault.currentPanel) { _ in
+        .onChange(of: vault.currentPanel) { _, _ in
             vault.showExpandedNote = false
             vault.openHeaderMenu = nil
             vault.openTaskDateMenu = nil
@@ -333,18 +370,6 @@ struct VaultContainerView: View {
         }
     }
 
-    private func overlaySheet<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        ZStack {
-            theme.dropBg
-                .ignoresSafeArea()
-            ScrollView {
-                content()
-            }
-        }
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.showImportPreview)
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vault.showExportSheet)
-    }
 
     // MARK: - Main vault header (list panel)
 

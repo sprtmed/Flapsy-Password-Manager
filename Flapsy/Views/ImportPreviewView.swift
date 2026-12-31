@@ -12,8 +12,7 @@ struct ImportPreviewView: View {
 
     private var needsDecryption: Bool {
         isKnoxBackup
-            && (vault.importPreview?.items.isEmpty ?? true)
-            && (vault.importPreview?.appNotes.isEmpty ?? true)
+            && vault.importPreview?.hasContent != true
     }
 
     var body: some View {
@@ -38,7 +37,7 @@ struct ImportPreviewView: View {
             } else if needsDecryption {
                 // Knox backup needs password to decrypt
                 backupPasswordSection
-            } else if let preview = vault.importPreview, !preview.items.isEmpty || !preview.appNotes.isEmpty {
+            } else if let preview = vault.importPreview, preview.hasContent {
                 // Show parsed item counts
                 itemPreview(preview)
             }
@@ -87,6 +86,7 @@ struct ImportPreviewView: View {
                         .padding(10)
                 }
                 SecureField("", text: $backupPassword)
+                    .accessibilityLabel("Backup password")
                     .textFieldStyle(.plain)
                     .font(.ui(13))
                     .foregroundColor(theme.text)
@@ -98,9 +98,9 @@ struct ImportPreviewView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(theme.inputBorder, lineWidth: 1)
             )
-            .onSubmit { vault.decryptKnoxBackup(password: backupPassword) }
+            .onSubmit { vault.decryptKnoxBackup(password: backupPassword); backupPassword = "" }
 
-            Button(action: { vault.decryptKnoxBackup(password: backupPassword) }) {
+            Button(action: { vault.decryptKnoxBackup(password: backupPassword); backupPassword = "" }) {
                 HStack(spacing: 6) {
                     if vault.isImporting {
                         ProgressView()
@@ -148,6 +148,15 @@ struct ImportPreviewView: View {
 
             // Item counts
             VStack(spacing: 6) {
+                if !preview.tasks.isEmpty {
+                    countRow(icon: "✓", label: "Tasks", count: preview.tasks.count)
+                }
+                if !preview.categories.isEmpty {
+                    countRow(icon: "◇", label: "Categories", count: preview.categories.count)
+                }
+                if !preview.appNoteTags.isEmpty {
+                    countRow(icon: "#", label: "Note tags", count: preview.appNoteTags.count)
+                }
                 if preview.loginCount > 0 {
                     countRow(icon: "\u{1F511}", label: "Logins", count: preview.loginCount)
                 }
@@ -166,13 +175,19 @@ struct ImportPreviewView: View {
             .cornerRadius(8)
 
             // Total
-            let totalUnits = preview.totalCount + preview.appNoteCount
+            let totalUnits = preview.totalCount + preview.appNoteCount + preview.tasks.count + preview.categories.count + preview.appNoteTags.count
             Text("Found \(totalUnits) item\(totalUnits == 1 ? "" : "s") to import")
                 .font(.ui(12))
                 .foregroundColor(theme.textSecondary)
 
             // Duplicate info
-            let dupeCount = preview.totalCount - ImportService.shared.deduplicateItems(
+            if isKnoxBackup {
+                Text("Merge new records by ID. Existing records and settings on this Mac stay unchanged.")
+                    .font(.ui(11))
+                    .foregroundColor(theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let dupeCount = isKnoxBackup ? 0 : preview.totalCount - ImportService.shared.deduplicateItems(
                 incoming: preview.items, existing: vault.items
             ).count
             if dupeCount > 0 {
@@ -182,7 +197,7 @@ struct ImportPreviewView: View {
             }
 
             // Category picker
-            categoryPicker
+            if !preview.items.isEmpty { categoryPicker }
 
             // Action buttons
             HStack(spacing: 8) {
@@ -203,7 +218,7 @@ struct ImportPreviewView: View {
                 .disabled(vault.isImporting)
 
                 Button(action: { vault.confirmImport() }) {
-                    Text("Import All")
+                    Text(isKnoxBackup ? "Merge backup" : "Import All")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)

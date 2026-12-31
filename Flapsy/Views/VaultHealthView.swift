@@ -27,9 +27,7 @@ struct VaultHealthView: View {
                     }
 
                     // Breach check status / results
-                    if vault.isCheckingBreaches {
-                        breachCheckingCard
-                    }
+                    breachCheckingCard
 
                     if showSection(.compromised) && !vault.compromisedItemIDs.isEmpty {
                         compromisedSection
@@ -65,7 +63,7 @@ struct VaultHealthView: View {
                         )
                     }
 
-                    if vault.flaggedItemIDs.isEmpty {
+                    if vault.mayShowAllClear {
                         allClearCard
                     }
                 }
@@ -122,7 +120,7 @@ struct VaultHealthView: View {
                 }
             }
 
-            Text(scoreLabel)
+            Text(vault.breachStatus.complete ? scoreLabel : "Local checks")
                 .font(.ui(13, weight: .semibold))
                 .foregroundColor(scoreColor)
 
@@ -262,12 +260,18 @@ struct VaultHealthView: View {
 
     private var breachCheckingCard: some View {
         HStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(theme.accentBlueLt)
-            Text("Checking passwords against breach database\u{2026}")
+            if vault.breachStatus == .checking { ProgressView().controlSize(.small) }
+            Text(vault.breachStatus.message)
                 .font(.ui(11))
                 .foregroundColor(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if ![BreachStatus.disabled, .checking, .empty].contains(vault.breachStatus) {
+                Spacer()
+                Button("Check now") { vault.runBreachCheck() }
+                    .font(.ui(11, weight: .semibold))
+                    .buttonStyle(.hand)
+                    .foregroundColor(theme.accentBlueLt)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -301,6 +305,10 @@ struct VaultHealthView: View {
                                     .font(.ui(10))
                                     .foregroundColor(theme.textFaint)
                                     .lineLimit(1)
+                                if let checked = vault.breachCheckedAt[item.id] {
+                                    Text(checked.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.ui(9)).foregroundColor(theme.textMuted)
+                                }
                             }
                             Spacer()
                             if let count = vault.breachOccurrences[item.id] {

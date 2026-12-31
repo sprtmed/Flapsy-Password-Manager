@@ -1,130 +1,106 @@
 import Cocoa
 import Combine
-import Foundation
 
-/// Monitors system-wide activity and triggers vault lock after inactivity.
-/// Tracks: mouse movement, key presses, screen sleep, system sleep, fast user switch.
+/// Sleep and session observers live for the app's lifetime. Turning off idle
+/// locking only removes the local input monitor and countdown.
 final class AutoLockService: ObservableObject {
-    /// Seconds until auto-lock given current inactivity, or nil when disabled.
-    /// Updated once per second so the UI can show a live countdown.
-    @Published var remainingSeconds: Int? = nil
-
-    private var globalMouseMonitor: Any?
-    private var globalKeyMonitor: Any?
-    private var inactivityTimer: Timer?
-    private var lastActivityDate = Date()
-
-    private var isEnabled: Bool = true
-    private var lockAfterMinutes: Int = 5
+    @Published private(set) var remainingSeconds: Int?
+    private var monitor: Any?
+    private var timer: Timer?
+    private var lastActivity: TimeInterval = 0
+    private var timeout: TimeInterval = 0
     private var onLock: (() -> Void)?
+    private let workspace: NotificationCenter
+    private let distributed: NotificationCenter
+    private let now: () -> TimeInterval
+    static let lockNotification = Notification.Name("com.apple.screenIsLocked")
+    private static let events: [Notification.Name] = [
+        NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+        NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidResignActiveNotification
+    ]
 
-    /// Starts monitoring. Call this after vault is unlocked.
-    func start(lockAfterMinutes: Int, onLock: @escaping () -> Void) {
-        stop() // clean up any previous session
+    init(workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         distributed: NotificationCenter = DistributedNotificationCenter.default(),
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.workspace = workspace
+        self.distributed = distributed
+        self.now = now
+    }
 
-        self.lockAfterMinutes = lockAfterMinutes
+    func observeSystem(onLock: @escaping () -> Void) {
+        stop()
         self.onLock = onLock
-        self.isEnabled = true
-        self.lastActivityDate = Date()
-        self.remainingSeconds = lockAfterMinutes > 0 ? lockAfterMinutes * 60 : nil
-
-        // Global mouse/keyboard activity monitors
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .scrollWheel]
-        ) { [weak self] _ in
-            self?.recordActivity()
+        for name in Self.events {
+            workspace.addObserver(self, selector: #selector(lockEvent), name: name, object: nil)
         }
-
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.keyDown]
-        ) { [weak self] _ in
-            self?.recordActivity()
-        }
-
-        // System sleep / screen lock / fast user switch / screen wake
-        let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(screenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        ws.addObserver(self, selector: #selector(screenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        ws.addObserver(self, selector: #selector(sessionDidResignActive), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
-
-        // Tick every second: update the live countdown and lock when it reaches zero.
-        inactivityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.tick()
+        // Additional best-effort signal. Retain the documented workspace
+        // notifications independently of this macOS-specific notification.
+        if let center = distributed as? DistributedNotificationCenter {
+            center.addObserver(self, selector: #selector(lockEvent), name: Self.lockNotification,
+                               object: nil, suspensionBehavior: .deliverImmediately)
+        } else {
+            distributed.addObserver(self, selector: #selector(lockEvent), name: Self.lockNotification, object: nil)
         }
     }
 
-    /// Stops all monitoring. Call on lock or app termination.
-    func stop() {
-        if let m = globalMouseMonitor { NSEvent.removeMonitor(m) }
-        if let m = globalKeyMonitor { NSEvent.removeMonitor(m) }
-        globalMouseMonitor = nil
-        globalKeyMonitor = nil
-        inactivityTimer?.invalidate()
-        inactivityTimer = nil
-        isEnabled = false
-        remainingSeconds = nil
-
-        let ws = NSWorkspace.shared.notificationCenter
-        ws.removeObserver(self, name: NSWorkspace.willSleepNotification, object: nil)
-        ws.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
-        ws.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
-        ws.removeObserver(self, name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
-    }
-
-    /// Update the timeout (e.g. when user changes setting while unlocked).
-    func updateTimeout(minutes: Int) {
-        lockAfterMinutes = minutes
-        lastActivityDate = Date()
-        if isEnabled {
-            remainingSeconds = minutes > 0 ? minutes * 60 : nil
+    func setIdleTimeout(minutes: Int?, window: NSWindow?) {
+        stopIdle()
+        guard let minutes else { return }
+        timeout = TimeInterval(min(30, max(1, minutes)) * 60)
+        recordActivity()
+        if let window {
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged]
+            ) { [weak self, weak window] event in
+                if let window, event.window === window { self?.recordActivity() }
+                return event
+            }
         }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    // MARK: - Private
-
-    private func recordActivity() {
-        lastActivityDate = Date()
+    func recordActivity() {
+        lastActivity = now()
+        remainingSeconds = Int(timeout)
     }
 
-    private func tick() {
-        guard isEnabled, lockAfterMinutes > 0 else { return }
-        let elapsed = Date().timeIntervalSince(lastActivityDate)
-        let remaining = Double(lockAfterMinutes) * 60 - elapsed
-        let clamped = max(0, Int(remaining.rounded()))
-        if remainingSeconds != clamped { remainingSeconds = clamped }
+    func tick() {
+        guard timeout > 0 else { return }
+        let remaining = timeout - (now() - lastActivity)
         if remaining <= 0 {
             triggerLock()
+        } else {
+            remainingSeconds = Int(remaining.rounded(.up))
         }
+    }
+
+    @objc private func lockEvent(_ notification: Notification) {
+        if Thread.isMainThread { triggerLock() }
+        else { DispatchQueue.main.async { [weak self] in self?.triggerLock() } }
     }
 
     private func triggerLock() {
-        guard isEnabled else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.onLock?()
-        }
-        stop()
+        stopIdle()
+        onLock?()
     }
 
-    // MARK: - System Events → Immediate Lock
-
-    @objc private func systemWillSleep(_ notification: Notification) {
-        triggerLock()
+    private func stopIdle() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        timer?.invalidate()
+        timer = nil
+        remainingSeconds = nil
+        timeout = 0
     }
 
-    @objc private func screenDidSleep(_ notification: Notification) {
-        triggerLock()
+    func stop() {
+        stopIdle()
+        workspace.removeObserver(self)
+        distributed.removeObserver(self)
+        onLock = nil
     }
 
-    @objc private func screenDidWake(_ notification: Notification) {
-        triggerLock()
-    }
-
-    @objc private func sessionDidResignActive(_ notification: Notification) {
-        triggerLock()
-    }
-
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 }

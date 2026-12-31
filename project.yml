@@ -30,8 +30,8 @@ targets:
         INFOPLIST_FILE: Flapsy/Info.plist
         CODE_SIGN_ENTITLEMENTS: Flapsy/Flapsy.entitlements
         PRODUCT_NAME: Flapsy
-        MARKETING_VERSION: "2.6.10"
-        CURRENT_PROJECT_VERSION: "122"
+        MARKETING_VERSION: "2.7.0"
+        CURRENT_PROJECT_VERSION: "123"
         SWIFT_VERSION: "5.9"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -65,3 +65,44 @@ targets:
         com.apple.security.automation.apple-events: true
         keychain-access-groups:
           - "$(AppIdentifierPrefix)com.knox.app"
+
+  # Hostless tests compile the same sources without starting FlapsyApp or
+  # touching an installed app, real vault, user Keychain or general pasteboard.
+  FlapsyTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Flapsy
+        excludes:
+          - FlapsyApp.swift
+          - "*.entitlements"
+          - Info.plist
+          - Assets.xcassets
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.knox.FlapsyTests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Flapsy/Flapsy-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Flapsy/Crypto/Argon2"
+          - "$(SRCROOT)/Flapsy/Crypto/Argon2/blake2"
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "A2_VISCTL=1"
+
+schemes:
+  Flapsy:
+    build:
+      targets:
+        Flapsy: all
+    test:
+      targets:
+        - FlapsyTests
+  FlapsyTests:
+    build:
+      targets:
+        FlapsyTests: [test]
+    test:
+      targets:
+        - FlapsyTests

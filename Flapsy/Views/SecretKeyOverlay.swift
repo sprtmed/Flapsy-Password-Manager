@@ -39,10 +39,12 @@ struct SecretKeyOverlay: View {
                         Text("Your Secret Key")
                             .font(.ui(18, weight: .bold))
                             .foregroundColor(theme.text)
-                        Text("Save this key somewhere safe. You'll need it\nto sign in on a new device.")
+                        Text(vault.isInitialSecretDisplay ? "Save this key outside Flapsy. It hides after two minutes or when you close the window." : "This key will hide automatically after 30 seconds.")
                             .font(.ui(12))
                             .foregroundColor(theme.textMuted)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 32)
                     }
 
                     // Secret Key display
@@ -50,7 +52,7 @@ struct SecretKeyOverlay: View {
                         Text(vault.displayedSecretKey)
                             .font(.mono(13, weight: .semibold))
                             .foregroundColor(theme.text)
-                            .textSelection(.enabled)
+                            .privacySensitive()
                             .multilineTextAlignment(.center)
                             .padding(16)
                             .frame(maxWidth: .infinity)
@@ -98,8 +100,8 @@ struct SecretKeyOverlay: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            warningBullet("This key cannot be recovered if lost")
-                            warningBullet("Store it in a safe place (not this device)")
+                            warningBullet("Keep a copy outside your vault")
+                            warningBullet("Keep it separate from the vault file")
                             warningBullet("You need both your password AND this key")
                         }
                     }
@@ -114,7 +116,7 @@ struct SecretKeyOverlay: View {
 
                     // Continue button
                     Button(action: { vault.dismissSecretKeyDisplay() }) {
-                        Text("I've saved my Secret Key")
+                        Text(vault.isInitialSecretDisplay ? "I've saved my Secret Key" : "Hide Secret Key")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)

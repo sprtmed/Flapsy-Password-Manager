@@ -6,6 +6,8 @@ struct SettingsView: View {
     @EnvironmentObject var vault: VaultViewModel
     @Environment(\.theme) var theme
 
+    @State private var idleDraft: Double?
+    @State private var clipboardDraft: Double?
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -55,12 +57,11 @@ struct SettingsView: View {
                     expandNotesSection
                 }
 
-                // Everything below is intentionally left ungrouped / unchanged.
                 secretKeySection
                 changePasswordSection
                 backupReminder
                 dataSection
-                securityInfo
+                SecuritySummaryView()
                 vaultLocation
                 dangerZoneSection
             }
@@ -224,7 +225,10 @@ struct SettingsView: View {
                     .font(.ui(13))
                     .foregroundColor(theme.text)
                 Spacer()
-                FlapsyToggle(isOn: $settings.autoLockEnabled)
+                FlapsyToggle(isOn: Binding(get: { settings.autoLockEnabled }, set: { enabled in
+                    if enabled { settings.autoLockEnabled = true }
+                    else { vault.requestApproval(.disableAutoLock) }
+                }))
             }
             .padding(.vertical, 10)
 
@@ -235,12 +239,17 @@ struct SettingsView: View {
                             .font(.ui(11))
                             .foregroundColor(theme.textFaint)
                         Spacer()
-                        Text("\(Int(settings.autoLockMinutes)) min")
+                        Text("\(Int(idleDraft ?? settings.autoLockMinutes)) min")
                             .font(.ui(12, weight: .semibold))
                             .foregroundColor(theme.accentBlueLt)
                     }
-                    Slider(value: $settings.autoLockMinutes, in: 1...30, step: 1)
-                        .tint(theme.accentBlue)
+                    Slider(value: Binding(get: { idleDraft ?? settings.autoLockMinutes },
+                                          set: { idleDraft = $0 }), in: 1...30, step: 1) { editing in
+                        guard !editing, let value = idleDraft else { return }
+                        idleDraft = nil
+                        vault.setIdleMinutes(Int(value))
+                    }
+                    .tint(theme.accentBlue)
                     HStack {
                         Text("1m")
                             .font(.ui(9))
@@ -270,7 +279,7 @@ struct SettingsView: View {
                         .foregroundColor(theme.text)
                 }
                 Spacer()
-                if BiometricService.shared.isBiometricAvailable {
+                if vault.canUseTouchID {
                     FlapsyToggle(isOn: Binding(
                         get: { settings.biometricEnabled },
                         set: { newValue in
@@ -285,7 +294,7 @@ struct SettingsView: View {
             }
             .padding(.vertical, 10)
 
-            if !BiometricService.shared.isBiometricAvailable {
+            if !vault.canUseTouchID {
                 Text("Touch ID is not available on this device")
                     .font(.ui(10))
                     .foregroundColor(theme.textFaint)
@@ -308,10 +317,13 @@ struct SettingsView: View {
                         .foregroundColor(theme.text)
                 }
                 Spacer()
-                FlapsyToggle(isOn: $settings.requireAuthToEdit)
+                FlapsyToggle(isOn: Binding(get: { settings.requireAuthToEdit }, set: { enabled in
+                    if enabled { settings.requireAuthToEdit = true }
+                    else { vault.requestApproval(.disableEditCheck) }
+                }))
             }
             .padding(.vertical, 4)
-            Text("Ask for Touch ID or your master password before editing a login. Off by default.")
+            Text("Requires a fresh check when editing a login that has a password. Copy and reveal are separate actions.")
                 .font(.ui(10))
                 .foregroundColor(theme.textFaint)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -336,14 +348,12 @@ struct SettingsView: View {
                     get: { settings.breachCheckEnabled },
                     set: { newValue in
                         settings.breachCheckEnabled = newValue
-                        if newValue {
-                            vault.runBreachCheck()
-                        }
+                        if newValue { vault.runBreachCheck() } else { vault.stopBreachCheck() }
                     }
                 ))
             }
             .padding(.vertical, 4)
-            Text("Checks passwords against Have I Been Pwned on unlock. Only 5-char SHA-1 prefixes are sent \u{2014} full passwords never leave your device.")
+            Text("Checks login passwords on unlock. Only five-character hash prefixes go to Have I Been Pwned. See Health for coverage.")
                 .font(.ui(10))
                 .foregroundColor(theme.textFaint)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -355,61 +365,33 @@ struct SettingsView: View {
     private var secretKeySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             FormLabel("SECRET KEY")
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Your Secret Key adds an extra layer of encryption. Store it safely — you'll need it if you move to a new device.")
-                    .font(.ui(10))
-                    .foregroundColor(theme.textMuted)
+            VStack(alignment: .leading, spacing: 10) {
+                Label(vault.secretStorageDescription, systemImage: "lock.shield")
+                    .font(.ui(12, weight: .medium))
+                    .foregroundColor(theme.text)
+                Text("Keep your Emergency Kit separate from your vault. Enter your master password to reveal the key for 30 seconds.")
+                    .font(.ui(11))
+                    .foregroundColor(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let formatted = vault.formattedSecretKey {
-                    HStack(spacing: 8) {
-                        Text(formatted)
-                            .font(.ui(11, weight: .medium))
-                            .foregroundColor(theme.text)
-                            .textSelection(.enabled)
-                            .lineLimit(nil)
-
-                        Spacer()
-
-                        Button(action: { vault.copySecretKey() }) {
-                            if vault.copiedField == "secretKey" {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(theme.accentGreen)
-                            } else {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(theme.accentBlueLt)
-                            }
-                        }
+                if vault.needsKeyStorageRetry {
+                    Button("Retry saving Secret Key…") { vault.requestApproval(.retryKeyStorage) }
                         .buttonStyle(.hand)
-                    }
-                    .padding(10)
-                    .background(theme.fieldBg)
-                    .cornerRadius(8)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(theme.inputBorder, lineWidth: 1)
-                    )
-                } else if SecureEnclaveService.shared.hasWrappedKey {
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 14))
-                            .foregroundColor(theme.accentGreen)
-                        Text("Protected by Secure Enclave")
-                            .font(.ui(11))
-                            .foregroundColor(theme.accentGreen)
-                    }
-                    .padding(10)
-                    .background(theme.accentGreen.opacity(0.08))
-                    .cornerRadius(8)
-                } else {
-                    Text("No Secret Key found (v1 vault)")
-                        .font(.ui(11))
-                        .foregroundColor(theme.textFaint)
+                        .font(.ui(12, weight: .semibold))
+                        .foregroundColor(theme.accentYellow)
                 }
+                Button(action: { vault.requestApproval(.revealSecret) }) {
+                    Label("Reveal Secret Key", systemImage: "eye")
+                        .font(.ui(12, weight: .semibold))
+                        .foregroundColor(theme.accentBlueLt)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.hand)
+                .disabled(vault.needsKeyStorageRetry)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(theme.fieldBg)
+            .cornerRadius(10)
         }
     }
 
@@ -444,7 +426,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 5) {
                 ZStack(alignment: .leading) {
                     if vault.changeNewPassword.isEmpty {
-                        Text("New password")
+                        Text("New password · \(PasswordPolicy.minimum)+ characters")
                             .font(.ui(13))
                             .foregroundColor(theme.textMuted)
                             .padding(10)
@@ -534,7 +516,7 @@ struct SettingsView: View {
 
             // Success
             if vault.changePasswordSuccess {
-                Text("\u{2713} Password updated")
+                Text("Password updated. Set up Touch ID again if needed.")
                     .font(.ui(11))
                     .foregroundColor(theme.accentGreen)
             }
@@ -584,7 +566,10 @@ struct SettingsView: View {
                     .font(.ui(13))
                     .foregroundColor(theme.text)
                 Spacer()
-                FlapsyToggle(isOn: $settings.clipboardClearEnabled)
+                FlapsyToggle(isOn: Binding(get: { settings.clipboardClearEnabled }, set: { enabled in
+                    if enabled { settings.clipboardClearEnabled = true }
+                    else { vault.requestApproval(.disableClipboardClear) }
+                }))
             }
             .padding(.vertical, 10)
 
@@ -595,12 +580,17 @@ struct SettingsView: View {
                             .font(.ui(11))
                             .foregroundColor(theme.textFaint)
                         Spacer()
-                        Text("\(Int(settings.clipboardClearSeconds))s")
+                        Text("\(Int(clipboardDraft ?? settings.clipboardClearSeconds))s")
                             .font(.ui(12, weight: .semibold))
                             .foregroundColor(theme.accentBlueLt)
                     }
-                    Slider(value: $settings.clipboardClearSeconds, in: 5...120, step: 5)
-                        .tint(theme.accentBlue)
+                    Slider(value: Binding(get: { clipboardDraft ?? settings.clipboardClearSeconds },
+                                          set: { clipboardDraft = $0 }), in: 5...120, step: 5) { editing in
+                        guard !editing, let value = clipboardDraft else { return }
+                        clipboardDraft = nil
+                        vault.setClipboardSeconds(Int(value))
+                    }
+                    .tint(theme.accentBlue)
                     HStack {
                         Text("5s")
                             .font(.ui(9))
@@ -630,7 +620,10 @@ struct SettingsView: View {
                         .foregroundColor(theme.text)
                 }
                 Spacer()
-                FlapsyToggle(isOn: $settings.openURLCopyPassword)
+                FlapsyToggle(isOn: Binding(get: { settings.openURLCopyPassword }, set: { enabled in
+                    if enabled { vault.requestApproval(.enableOpenAndCopy) }
+                    else { settings.openURLCopyPassword = false }
+                }))
             }
             .padding(.vertical, 4)
             Text("Shows a launch button that copies the password and opens the URL in your browser.")
@@ -654,7 +647,13 @@ struct SettingsView: View {
                         .foregroundColor(theme.text)
                 }
                 Spacer()
-                FlapsyToggle(isOn: $settings.fillSearchFromBrowser)
+                FlapsyToggle(isOn: Binding(get: { settings.fillSearchFromBrowser }, set: { enabled in
+                    if enabled { vault.requestApproval(.enableBrowserSearch) }
+                    else {
+                        settings.fillSearchFromBrowser = false
+                        vault.clearBrowserContext()
+                    }
+                }))
             }
             .padding(.vertical, 4)
             Text("When opened from Safari or Chrome, pre-fills the search with the site's domain. macOS asks once per browser for permission.")
@@ -985,58 +984,12 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Security Info
-
-    private var securityInfo: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            FormLabel("SECURITY")
-            VStack(spacing: 5) {
-                securityRow("Encryption", value: "AES-256-GCM")
-                securityRow("KDF", value: Argon2Service.shared.parameterDescription)
-                securityRow("Secret Key", value: SecureEnclaveService.shared.isAvailable ? "128-bit + HKDF + SE" : "128-bit + HKDF")
-                securityRow("Key memory", value: "mlock + zero-wipe")
-                securityRow("Anti-debug", value: "ptrace + sysctl")
-                securityRow("File perms", value: "0600 owner-only")
-                securityRow("Salt integrity", value: "SHA-256 checksum")
-                securityRow("Brute-force", value: "Persistent lockout")
-                securityRow("Clipboard", value: "Concealed + auto-clear")
-                securityRow("Min password", value: "12 characters")
-                securityRow("Storage", value: "Local only")
-                securityRow("Vault HMAC", value: "HMAC-SHA256")
-                securityRow("Edit re-auth", value: "Password / Touch ID")
-                securityRow("Password history", value: "Last 20 changes")
-                securityRow("Breach check", value: settings.breachCheckEnabled ? "HIBP k-Anonymity" : "Disabled")
-                securityRow("Network", value: (settings.checkForUpdates || settings.breachCheckEnabled) ? "Update check + HIBP prefixes" : settings.checkForUpdates ? "Update check only" : "None")
-                securityRow("Biometrics", value: "Touch ID")
-            }
-        }
-        .padding(14)
-        .background(theme.cardBg)
-        .cornerRadius(10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(theme.cardBorder, lineWidth: 1)
-        )
-    }
-
-    private func securityRow(_ label: String, value: String) -> some View {
-        HStack {
-            Text("\u{25C8} \(label)")
-                .font(.ui(11))
-                .foregroundColor(theme.textFaint)
-            Spacer()
-            Text(value)
-                .font(.ui(11, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-        }
-    }
-
     // MARK: - Vault Location
 
     private var vaultLocation: some View {
         VStack(alignment: .leading, spacing: 4) {
             FormLabel("VAULT LOCATION")
-            Text(StorageService.shared.vaultFilePath)
+            Text(vault.storage.vaultFilePath)
                 .font(.ui(11))
                 .foregroundColor(theme.textFaint)
                 .lineLimit(nil)
@@ -1057,7 +1010,7 @@ struct SettingsView: View {
             FormLabel("DANGER ZONE")
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Permanently delete your vault and all stored passwords. This cannot be undone.")
+                Text("Delete this Mac’s active vault and rolling backup. Recovery folders and separate backups will remain. This cannot be undone.")
                     .font(.ui(10))
                     .foregroundColor(theme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1150,5 +1103,76 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(theme.accentRed.opacity(0.3), lineWidth: 1)
         )
+    }
+}
+
+/// Mirrors the running configuration. Hardware support alone does not mean
+/// Touch ID is enabled or a Secret Key is hardware-wrapped.
+struct SecuritySummaryView: View {
+    @EnvironmentObject var settings: SettingsViewModel
+    @EnvironmentObject var vault: VaultViewModel
+    @Environment(\.theme) var theme
+    @State private var expanded = false
+
+    init(expanded: Bool = false) { _expanded = State(initialValue: expanded) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            FormLabel("SECURITY")
+            VStack(spacing: 7) {
+                securityRow("Idle lock", value: settings.autoLockEnabled ? "\(Int(settings.autoLockMinutes)) min" : "Off")
+                securityRow("Sleep and user switch", value: "Lock")
+                securityRow("Touch ID", value: !vault.canUseTouchID ? "Unavailable" :
+                                (settings.biometricEnabled && vault.hasQuickUnlock ? "On · biometric key" : "Off"))
+                securityRow("Edit login check", value: settings.requireAuthToEdit ? "On" : "Off")
+                securityRow("Clipboard", value: settings.clipboardDelay.map { "Clear in \($0)s" } ?? "Timer off")
+                securityRow("Secret Key", value: vault.secretStorageDescription)
+                securityRow("Export", value: "Master password")
+                securityRow("Breach check", value: settings.breachCheckEnabled ? "On" : "Off")
+                securityRow("Update checks", value: settings.checkForUpdates ? "On" : "Off")
+                securityRow("Network", value: settings.networkDescription)
+
+                Divider()
+                DisclosureGroup("Technical details", isExpanded: $expanded) {
+                    VStack(spacing: 7) {
+                        securityRow("Encryption", value: "AES-256-GCM")
+                        securityRow("Argon2id", value: "128 MiB · 3 passes · 4 lanes")
+                        securityRow("Secret Key", value: "128-bit + HKDF")
+                        securityRow("Key memory", value: "Best-effort pin and wipe")
+                        securityRow("Anti-debug", value: "Release builds")
+                        securityRow("File permissions", value: "Owner-only writes")
+                        securityRow("Salt check", value: "SHA-256 corruption check")
+                        securityRow("Failed attempts", value: "Persistent retry delay")
+                        securityRow("New passwords", value: "\(PasswordPolicy.minimum)+ characters")
+                        securityRow("Vault storage", value: "Local")
+                        securityRow("New vault writes", value: "HMAC-SHA256")
+                        securityRow("Password history", value: "Up to 20 changes")
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.ui(11, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+                .padding(.top, 3)
+            }
+        }
+        .padding(14)
+        .background(theme.cardBg)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(theme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func securityRow(_ label: String, value: String) -> some View {
+        HStack {
+            Text("\u{25C8} \(label)")
+                .font(.ui(11))
+                .foregroundColor(theme.textFaint)
+            Spacer()
+            Text(value)
+                .font(.ui(11, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+        }
     }
 }

@@ -1,9 +1,7 @@
 import SwiftUI
 
 struct PasswordStrength {
-    /// Minimum strength score required for vault creation and password changes.
-    static let minimumRequired = 50
-
+    /// Display estimate only. PasswordPolicy handles new master and export passwords.
     static func calculate(_ password: String) -> Int {
         guard !password.isEmpty else { return 0 }
         var score = 0

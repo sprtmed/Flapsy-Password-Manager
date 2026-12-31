@@ -3,6 +3,25 @@ import SwiftUI
 import Combine
 
 final class SettingsViewModel: ObservableObject {
+    private let saveUpdatePreference: (Bool) -> Void
+
+    init(saveUpdatePreference: @escaping (Bool) -> Void = { UpdateCheckService.isEnabled = $0 }) {
+        self.saveUpdatePreference = saveUpdatePreference
+    }
+
+    var clipboardDelay: Int? {
+        clipboardClearEnabled ? min(120, max(5, Int(clipboardClearSeconds))) : nil
+    }
+
+    var networkDescription: String {
+        switch (checkForUpdates, breachCheckEnabled) {
+        case (true, true): return "GitHub + HIBP prefixes"
+        case (true, false): return "GitHub updates only"
+        case (false, true): return "HIBP prefixes only"
+        case (false, false): return "Off"
+        }
+    }
+
     @Published var theme: String = "dark" {
         didSet { NotificationCenter.default.post(name: .menuBarIconChanged, object: nil) }
     }
@@ -23,7 +42,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var defaultFavoritesFilter: Bool = false
     @Published var confirmBeforeDelete: Bool = true
     @Published var checkForUpdates: Bool = true {
-        didSet { UpdateCheckService.isEnabled = checkForUpdates }
+        didSet { saveUpdatePreference(checkForUpdates) }
     }
     @Published var keepWindowOpen: Bool = false
     @Published var openURLCopyPassword: Bool = false
@@ -67,9 +86,9 @@ final class SettingsViewModel: ObservableObject {
         menuBarShowLabel = settings.menuBarShowLabel
         menuBarLabel = settings.menuBarLabel
         autoLockEnabled = settings.autoLockEnabled
-        autoLockMinutes = Double(settings.autoLockMinutes)
+        autoLockMinutes = Double(min(30, max(1, settings.autoLockMinutes)))
         clipboardClearEnabled = settings.clipboardClearEnabled
-        clipboardClearSeconds = Double(settings.clipboardClearSeconds)
+        clipboardClearSeconds = Double(min(120, max(5, settings.clipboardClearSeconds)))
         biometricEnabled = settings.biometricEnabled
         defaultFavoritesFilter = settings.defaultFavoritesFilter
         confirmBeforeDelete = settings.confirmBeforeDelete
@@ -114,7 +133,7 @@ final class SettingsViewModel: ObservableObject {
         showDueTasksInMenuBar = false
         fillSearchFromBrowser = false
         requireAuthToEdit = false
-        // lastBackupDate intentionally not reset
+        lastBackupDate = nil
     }
 
     func toVaultSettings() -> VaultSettings {

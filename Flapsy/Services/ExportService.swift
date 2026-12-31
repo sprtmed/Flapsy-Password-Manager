@@ -65,8 +65,9 @@ final class ExportService {
     ///   remaining: AES-256-GCM encrypted VaultData JSON
     ///
     /// Key derivation: Argon2id(password, salt) → 256-bit AES key
-    func exportEncryptedBackup(vault: VaultData, password: String, to url: URL) throws {
-        guard !vault.items.isEmpty || !vault.notes.isEmpty else { throw ExportError.noItems }
+    func encryptedBackup(vault: VaultData, password: String) throws -> Data {
+        guard !vault.items.isEmpty || !vault.notes.isEmpty || !vault.tasks.isEmpty ||
+                !vault.categories.isEmpty || !vault.noteTags.isEmpty else { throw ExportError.noItems }
 
         // Generate a fresh salt
         let salt = EncryptionService.shared.generateSalt(byteCount: 32)
@@ -81,7 +82,8 @@ final class ExportService {
         // Encode vault to JSON
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let json = try encoder.encode(vault)
+        var json = try encoder.encode(vault)
+        defer { json.resetBytes(in: 0..<json.count) }
 
         // Encrypt
         let encrypted = try EncryptionService.shared.encrypt(json, using: key)
@@ -96,77 +98,15 @@ final class ExportService {
         fileData.append(salt)  // 32 bytes salt
         fileData.append(encrypted)  // encrypted payload
 
-        try fileData.write(to: url, options: [.atomic, .completeFileProtection])
+        return fileData
     }
 
     // MARK: - Export CSV
 
     /// Exports all vault items, plus Notes-app notes as `note` rows, as a CSV file.
-    func exportCSV(items: [VaultItem], notes: [Note] = [], to url: URL) throws {
+    func csvData(items: [VaultItem], notes: [Note] = []) throws -> Data {
         guard !items.isEmpty || !notes.isEmpty else { throw ExportError.noItems }
 
-        var csv = "type,name,url,username,password,totp_secret,cardholder,card_number,expiry,cvv,notes,category,favorite,created,modified\n"
-
-        for item in items {
-            let row = [
-                item.type.rawValue,
-                escapeCSVField(item.name),
-                escapeCSVField(item.url ?? ""),
-                escapeCSVField(item.username ?? ""),
-                escapeCSVField(item.password ?? ""),
-                escapeCSVField(item.totpSecret ?? ""),
-                escapeCSVField(item.cardHolder ?? ""),
-                escapeCSVField(item.cardNumber ?? ""),
-                escapeCSVField(item.expiry ?? ""),
-                escapeCSVField(item.cvv ?? ""),
-                escapeCSVField(item.noteText ?? item.loginNotes ?? item.cardNotes ?? ""),
-                escapeCSVField(item.category),
-                item.isFavorite ? "1" : "0",
-                ISO8601DateFormatter().string(from: item.createdAt),
-                ISO8601DateFormatter().string(from: item.modifiedAt)
-            ]
-            csv += row.joined(separator: ",") + "\n"
-        }
-
-        // Notes: first line as the name, full text in the notes column, tag as the category
-        for note in notes {
-            let row = [
-                ItemType.note.rawValue,
-                escapeCSVField(note.displayTitle),
-                "", "", "", "", "", "", "", "",
-                escapeCSVField(note.body),
-                escapeCSVField(note.tag ?? ""),
-                note.isFavorite ? "1" : "0",
-                ISO8601DateFormatter().string(from: note.createdAt),
-                ISO8601DateFormatter().string(from: note.modifiedAt)
-            ]
-            csv += row.joined(separator: ",") + "\n"
-        }
-
-        guard let data = csv.data(using: .utf8) else { throw ExportError.writeFailed }
-        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        return FlapsyCSV.encode(items: items, notes: notes)
     }
-
-    // MARK: - Helpers
-
-    /// Truncates field values that exceed the maximum safe CSV cell length.
-    /// Some spreadsheet applications corrupt cells beyond 32,767 characters.
-    private func truncateField(_ value: String, maxLength: Int = 32_767) -> String {
-        guard value.count > maxLength else { return value }
-        return String(value.prefix(maxLength - 3)) + "..."
-    }
-
-    private func escapeCSVField(_ value: String) -> String {
-        var field = value
-        // Neutralize formula injection: prefix with single quote if field starts
-        // with a character that spreadsheet apps interpret as a formula trigger.
-        if let first = field.first, "=+\\-@|".contains(first) {
-            field = "'" + field
-        }
-        if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
-            return "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-        }
-        return field
-    }
-
 }

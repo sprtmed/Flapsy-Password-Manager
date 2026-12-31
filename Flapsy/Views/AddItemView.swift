@@ -307,7 +307,7 @@ struct AddItemView: View {
         VStack(alignment: .leading, spacing: 5) {
             FormLabel("CARD NUMBER")
             FormTextField(placeholder: "0000 0000 0000 0000", text: $vault.newCardNumber)
-                .onChange(of: vault.newCardNumber) { val in
+                .onChange(of: vault.newCardNumber) { _, val in
                     let formatted = VaultViewModel.formatCardNumber(val)
                     if formatted != val { vault.newCardNumber = formatted }
                 }
@@ -316,7 +316,7 @@ struct AddItemView: View {
             VStack(alignment: .leading, spacing: 5) {
                 FormLabel("EXPIRY")
                 FormTextField(placeholder: "MM/YY", text: $vault.newExpiry)
-                    .onChange(of: vault.newExpiry) { val in
+                    .onChange(of: vault.newExpiry) { _, val in
                         let formatted = VaultViewModel.formatExpiry(val)
                         if formatted != val { vault.newExpiry = formatted }
                     }
@@ -335,7 +335,7 @@ struct AddItemView: View {
                         .font(.ui(13))
                         .foregroundColor(theme.text)
                         .padding(10)
-                        .onChange(of: vault.newCvv) { val in
+                        .onChange(of: vault.newCvv) { _, val in
                             let formatted = VaultViewModel.formatCVV(val)
                             if formatted != val { vault.newCvv = formatted }
                         }

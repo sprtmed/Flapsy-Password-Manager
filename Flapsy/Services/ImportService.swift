@@ -17,6 +17,7 @@ final class ImportService {
         case bitwardenCSV   = "Bitwarden CSV"
         case chromeCSV      = "Chrome CSV"
         case genericCSV     = "Generic CSV"
+        case flapsyCSV      = "Flapsy CSV"
         case knoxBackup     = "Flapsy Backup"
     }
 
@@ -42,10 +43,16 @@ final class ImportService {
         var items: [VaultItem] = []
         var format: ImportFormat = .genericCSV
         /// Standalone Notes-app notes recovered from a .knox backup (empty for
-        /// CSV/JSON imports, which have no concept of app notes).
+        /// third-party imports, which have no concept of app notes).
         var appNotes: [Note] = []
         /// Note tags recovered from a .knox backup.
         var appNoteTags: [VaultCategory] = []
+        var tasks: [TodoTask] = []
+        var categories: [VaultCategory] = []
+
+        var hasContent: Bool {
+            !items.isEmpty || !appNotes.isEmpty || !appNoteTags.isEmpty || !tasks.isEmpty || !categories.isEmpty
+        }
 
         var loginCount: Int { items.filter { $0.type == .login }.count }
         var cardCount: Int { items.filter { $0.type == .card }.count }
@@ -116,10 +123,15 @@ final class ImportService {
         }
 
         progress?("Parsing CSV\u{2026}")
-        let rows = parseCSV(text)
+        let rows = try parseCSV(text)
         guard rows.count > 1 else { throw ImportError.emptyFile }
 
-        let headers = rows[0].map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
+        let headers = rows[0].map {
+            $0.lowercased().trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        }
+        if headers == FlapsyCSV.columns || headers == FlapsyCSV.legacyColumns {
+            return try FlapsyCSV.decode(rows.dropFirst(), headers: headers)
+        }
         let dataRows = Array(rows.dropFirst())
 
         let format = detectCSVFormat(headers: headers)
@@ -193,7 +205,8 @@ final class ImportService {
         var dict: [String: String] = [:]
         for (i, header) in headers.enumerated() {
             if i < row.count {
-                dict[header] = row[i].trimmingCharacters(in: .whitespaces)
+                // Spaces can be significant in credentials and notes.
+                dict[header] = row[i]
             }
         }
         return dict
@@ -287,6 +300,7 @@ final class ImportService {
             username: loginUser,
             password: loginPass,
             category: "personal",
+            totpSecret: dict["login_totp"].flatMap { $0.isEmpty ? nil : $0 },
             loginNotes: notes.isEmpty ? nil : notes
         )
     }
@@ -445,7 +459,7 @@ final class ImportService {
         guard magic == "FLPY" else { throw ImportError.parseError("Not a valid Flapsy backup") }
 
         // Read version
-        let version = data[4..<8].withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+        let version = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian }
 
         let key: SymmetricKey
         let encrypted: Data
@@ -478,12 +492,14 @@ final class ImportService {
         }
 
         // Decrypt
-        let decrypted: Data
+        var decrypted: Data
         do {
             decrypted = try EncryptionService.shared.decrypt(encrypted, using: key)
         } catch {
             throw ImportError.decryptionFailed
         }
+
+        defer { decrypted.resetBytes(in: 0..<decrypted.count) }
 
         // Decode VaultData
         let decoder = JSONDecoder()
@@ -495,7 +511,8 @@ final class ImportService {
             throw ImportError.parseError("Could not decode backup data")
         }
 
-        return ImportResult(items: vaultData.items, format: .knoxBackup, appNotes: vaultData.notes, appNoteTags: vaultData.noteTags)
+        return ImportResult(items: vaultData.items, format: .knoxBackup, appNotes: vaultData.notes,
+                            appNoteTags: vaultData.noteTags, tasks: vaultData.tasks, categories: vaultData.categories)
     }
 
     // MARK: - Duplicate Detection
@@ -532,93 +549,50 @@ final class ImportService {
 
     // MARK: - CSV Parser
 
-    /// RFC 4180-compliant CSV parser. Handles quoted fields, embedded commas, newlines, escaped quotes.
-    func parseCSV(_ text: String) -> [[String]] {
+    /// Walk Unicode scalars so consecutive CR/LF are recognized as a single
+    /// record separator outside quotes and kept verbatim inside a field.
+    func parseCSV(_ text: String) throws -> [[String]] {
         var rows: [[String]] = []
-        var currentRow: [String] = []
-        var currentField = ""
-        var inQuotes = false
-
-        let chars = Array(text)
-        var i = 0
-
-        while i < chars.count {
-            let c = chars[i]
-
-            if inQuotes {
-                if c == "\"" {
-                    // Check for escaped quote ""
-                    if i + 1 < chars.count && chars[i + 1] == "\"" {
-                        currentField.append("\"")
-                        i += 2
-                    } else {
-                        inQuotes = false
-                        i += 1
-                    }
+        var row: [String] = []
+        var field = ""
+        var quoted = false
+        let chars = text.unicodeScalars
+        var position = chars.startIndex
+        if chars.first == "\u{FEFF}" { chars.formIndex(after: &position) }
+        while position != chars.endIndex {
+            let c = chars[position]
+            chars.formIndex(after: &position)
+            if c == "\"" {
+                if quoted {
+                    if position != chars.endIndex && chars[position] == "\"" {
+                        field.append("\"")
+                        chars.formIndex(after: &position)
+                    } else { quoted = false }
+                } else if field.isEmpty {
+                    quoted = true
                 } else {
-                    currentField.append(c)
-                    i += 1
+                    field.append("\"")
                 }
+            } else if quoted {
+                field.unicodeScalars.append(c)
+            } else if c == "," {
+                row.append(field)
+                field = ""
+            } else if c == "\r" || c == "\n" {
+                if c == "\r", position != chars.endIndex, chars[position] == "\n" {
+                    chars.formIndex(after: &position)
+                }
+                row.append(field)
+                rows.append(row)
+                field = ""
+                row = []
             } else {
-                if c == "\"" {
-                    inQuotes = true
-                    i += 1
-                } else if c == "," {
-                    currentRow.append(currentField)
-                    currentField = ""
-                    i += 1
-                } else if c == "\r" {
-                    // Handle \r\n or lone \r
-                    currentRow.append(currentField)
-                    currentField = ""
-                    rows.append(currentRow)
-                    currentRow = []
-                    i += 1
-                    if i < chars.count && chars[i] == "\n" { i += 1 }
-                } else if c == "\n" {
-                    currentRow.append(currentField)
-                    currentField = ""
-                    rows.append(currentRow)
-                    currentRow = []
-                    i += 1
-                } else {
-                    currentField.append(c)
-                    i += 1
-                }
+                field.unicodeScalars.append(c)
             }
         }
-
-        // Final field/row
-        if !currentField.isEmpty || !currentRow.isEmpty {
-            currentRow.append(currentField)
-            rows.append(currentRow)
-        }
-
+        guard !quoted else { throw ImportError.parseError("Unclosed quoted CSV field.") }
+        if !field.isEmpty || !row.isEmpty { row.append(field); rows.append(row) }
         return rows
-    }
-
-    // MARK: - Encoding Detection
-
-    /// Attempts to detect the character encoding of an import file by checking
-    /// for BOM sequences and falling back to byte frequency analysis.
-    private func detectEncoding(_ data: Data) -> String.Encoding {
-        if data.count >= 3, data[0] == 0xEF, data[1] == 0xBB, data[2] == 0xBF {
-            return .utf8
-        }
-        if data.count >= 2, data[0] == 0xFF, data[1] == 0xFE {
-            return .utf16LittleEndian
-        }
-        if data.count >= 2, data[0] == 0xFE, data[1] == 0xFF {
-            return .utf16BigEndian
-        }
-        let sampleSize = min(data.count, 4096)
-        if sampleSize > 0 {
-            let asciiCount = data.prefix(sampleSize).filter { $0 < 128 }.count
-            if Double(asciiCount) / Double(sampleSize) > 0.92 {
-                return .utf8
-            }
-        }
-        return .windowsCP1252
     }
 
     // MARK: - Helpers

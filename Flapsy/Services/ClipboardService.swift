@@ -12,17 +12,23 @@ final class ClipboardService {
         "org.nspasteboard.ConcealedType"
     )
 
-    private init() {}
+    private let pasteboard: NSPasteboard
+
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
 
     /// Copies a string to the clipboard and optionally schedules auto-clear.
     /// Marks the content as "concealed" so well-behaved clipboard managers
     /// will not persist it in their history.
-    func copy(_ string: String, clearAfter seconds: Int? = nil) {
-        let pasteboard = NSPasteboard.general
+    func copy(_ string: String, clearAfter seconds: Int?) {
+        cancelClear()
+        // Publish the marker and value as a single pasteboard item.
+        let item = NSPasteboardItem()
+        guard item.setData(Data(), forType: Self.concealedType),
+              item.setString(string, forType: .string) else { return }
         pasteboard.clearContents()
-        pasteboard.setString(string, forType: .string)
-        // Mark as concealed — the value is irrelevant, only the type's presence matters
-        pasteboard.setString("", forType: Self.concealedType)
+        guard pasteboard.writeObjects([item]) else { lastChangeCount = 0; return }
         lastChangeCount = pasteboard.changeCount
 
         if let seconds = seconds, seconds > 0 {
@@ -36,12 +42,14 @@ final class ClipboardService {
     func scheduleClear(after seconds: Int) {
         clearTimer?.invalidate()
         let expectedCount = lastChangeCount
-        clearTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds), repeats: false) { _ in
-            let pasteboard = NSPasteboard.general
+        let timer = Timer(timeInterval: TimeInterval(seconds), repeats: false) { [weak self] _ in
+            guard let pasteboard = self?.pasteboard else { return }
             if pasteboard.changeCount == expectedCount {
                 pasteboard.clearContents()
             }
         }
+        clearTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// Cancels a pending clipboard clear.
@@ -50,27 +58,11 @@ final class ClipboardService {
         clearTimer = nil
     }
 
-    /// Removes transient originator metadata that some clipboard managers use
-    /// to track which application placed the current pasteboard content.
-    private func stripOriginatorMetadata() {
-        let pasteboard = NSPasteboard.general
-        let transientTypes = [
-            NSPasteboard.PasteboardType("com.apple.pasteboard.promised-type-identifiers"),
-            NSPasteboard.PasteboardType("net.antelle.keeweb.clipboard-clear")
-        ]
-        for ptype in transientTypes {
-            if pasteboard.data(forType: ptype) != nil {
-                pasteboard.setData(Data(), forType: ptype)
-            }
-        }
-    }
-
     /// Clears the clipboard immediately if it still holds content we placed,
     /// and cancels any pending auto-clear timer.
     func forceClearIfOwned() {
         clearTimer?.invalidate()
         clearTimer = nil
-        let pasteboard = NSPasteboard.general
         if pasteboard.changeCount == lastChangeCount && lastChangeCount != 0 {
             pasteboard.clearContents()
         }

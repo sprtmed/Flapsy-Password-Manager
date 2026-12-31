@@ -5,35 +5,6 @@ import os.log
 
 private let logger = Logger(subsystem: "com.knox.app", category: "Vault")
 
-// MARK: - Brute-Force Persistence
-
-/// Persists failed-attempt count and lockout-end timestamp to UserDefaults
-/// so that quitting/relaunching cannot reset the brute-force counter.
-private enum BruteForceState {
-    private static let defaults = UserDefaults.standard
-    private static let attemptsKey  = "com.knox.bruteforce.failedAttempts"
-    private static let lockoutEndKey = "com.knox.bruteforce.lockoutEnd"
-
-    static var persistedFailedAttempts: Int {
-        get { defaults.integer(forKey: attemptsKey) }
-        set { defaults.set(newValue, forKey: attemptsKey) }
-    }
-
-    static var lockoutEndDate: Date? {
-        get {
-            let ts = defaults.double(forKey: lockoutEndKey)
-            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
-        }
-        set {
-            if let d = newValue {
-                defaults.set(d.timeIntervalSince1970, forKey: lockoutEndKey)
-            } else {
-                defaults.removeObject(forKey: lockoutEndKey)
-            }
-        }
-    }
-}
-
 enum AppScreen: Equatable {
     case lock
     case setup       // First-launch: create master password
@@ -96,10 +67,15 @@ final class VaultViewModel: ObservableObject {
     @Published var shakeError: Bool = false
     @Published var isLockedOut: Bool = false
     @Published var lockoutRemainingSeconds: Int = 0
-    private var failedAttempts: Int {
-        didSet { BruteForceState.persistedFailedAttempts = failedAttempts }
-    }
-    private var lockoutTimer: Timer?
+    var lockoutTimer: Timer?
+    var revealTimer: Timer?
+    @Published var isInitialSecretDisplay = false
+    @Published var securityNotice = ""
+    @Published var needsKeyStorageRetry = false
+    @Published var secretStorageDescription = "Unknown"
+    var sessionID = UUID()
+    var authorizationID: UUID?
+    let retry: RetryState
 
     // MARK: - Secret Key Recovery (v2 vault, Keychain lost)
     @Published var needsSecretKeyRecovery: Bool = false
@@ -116,7 +92,9 @@ final class VaultViewModel: ObservableObject {
     @Published var setupError: String = ""
 
     // MARK: - Vault Data
-    @Published var items: [VaultItem] = []
+    @Published var items: [VaultItem] = [] {
+        didSet { invalidateBreachResults(previous: oldValue) }
+    }
     @Published var categories: [VaultCategory] = []
 
     // MARK: - To-Do (standalone To-Do mini-app)
@@ -149,13 +127,16 @@ final class VaultViewModel: ObservableObject {
     @Published var newNoteTagColor: String = VaultCategory.availableColors[0]
 
     // MARK: - Search & Filters
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet { if searchText != oldValue { quickCopyID = nil } }
+    }
     /// Site of the browser tab Flapsy was opened from (nil if not opened from a supported browser).
     /// Stays set while the window is open, even if the user edits the search.
     @Published var browserSite: BrowserSite? = nil {
         didSet {
             // New window session or different site: drop any pending "Save site?" offer
             if browserSite != oldValue {
+                quickCopyID = nil
                 siteAliasOffer = nil
                 siteAliasOffersAsked = []
             }
@@ -168,16 +149,46 @@ final class VaultViewModel: ObservableObject {
         return searchText == site.domain
     }
 
-    /// The only login (with a password) found by an untouched site search — Return copies its password.
+    var refreshBrowserSite: ((@escaping (BrowserSite?) -> Void) -> Void)?
+    private var quickCopyID: UUID?
+
     var readySiteMatch: VaultItem? { readySiteMatch(in: filteredItems) }
 
-    /// Same as `readySiteMatch`, for callers that already hold `filteredItems`.
     func readySiteMatch(in results: [VaultItem]) -> VaultItem? {
-        guard isSiteSearch else { return nil }
+        guard isUnlocked, settingsViewModel?.fillSearchFromBrowser == true,
+              isSiteSearch, let site = browserSite, refreshBrowserSite != nil else { return nil }
         let logins = results.filter { $0.type == .login }
-        guard logins.count == 1, let only = logins.first, !(only.password ?? "").isEmpty else { return nil }
-        return only
+        guard logins.count == 1, let login = logins.first, !(login.password ?? "").isEmpty,
+              site.authorizesShortcut(for: login),
+              !activeItems.contains(where: { $0.id != login.id && site.authorizesShortcut(for: $0) })
+        else { return nil }
+        return login
     }
+
+    func copyReadyPassword(_ id: UUID, selectionUnchanged: @escaping () -> Bool) {
+        guard let refreshBrowserSite, let expected = browserSite, readySiteMatch?.id == id,
+              selectedItemID == nil, currentPanel == .list, !isModalOverlayShown else { return }
+        let request = UUID()
+        quickCopyID = request
+        refreshBrowserSite { [weak self] fresh in
+            guard let self, self.quickCopyID == request, self.isUnlocked else { return }
+            self.quickCopyID = nil
+            guard fresh == expected, self.browserSite == expected, self.selectedItemID == nil,
+                  self.currentPanel == .list, !self.isModalOverlayShown, selectionUnchanged(),
+                  let login = self.readySiteMatch, login.id == id else {
+                self.showToast("Site or selection changed. Nothing copied.")
+                return
+            }
+            self.copyPassword(of: login, fieldName: "qa-pass-\(id)")
+        }
+    }
+
+    func clearBrowserContext() {
+        quickCopyID = nil
+        refreshBrowserSite = nil
+        browserSite = nil
+    }
+
     @Published var typeFilter: ItemType? = nil
     @Published var activeCategory: String = "all"
     @Published var showFavoritesOnly: Bool = false
@@ -232,7 +243,10 @@ final class VaultViewModel: ObservableObject {
     var expandedNoteAutoOpened: Bool = false
 
     // MARK: - Edit Item
-    @Published var isEditingItem: Bool = false
+    @Published var isEditingItem: Bool = false {
+        didSet { if !isEditingItem { clearEditDraft() } }
+    }
+    private var editingItemID: UUID?
     @Published var editName: String = ""
     @Published var editUrl: String = ""
     @Published var editUsername: String = ""
@@ -265,7 +279,12 @@ final class VaultViewModel: ObservableObject {
     @Published var isExporting: Bool = false
     @Published var exportPasswordInput: String = ""
     @Published var exportPasswordConfirm: String = ""
-    @Published var csvExportMasterPassword: String = ""
+    @Published var exportMasterPassword = ""
+    var exportID: UUID?
+    var importID: UUID?
+    var pendingImportURL: URL?
+    var chooseExportFile: (ExportService.ExportFormat) -> URL? = ExportService.shared.showSavePanel
+    var chooseImportFile: () -> URL? = ImportService.shared.showOpenPanel
     @Published var csvExportConfirmed: Bool = false
 
     // MARK: - Change Password
@@ -281,7 +300,7 @@ final class VaultViewModel: ObservableObject {
     @Published var reauthPassword: String = ""
     @Published var reauthError: String = ""
     @Published var isReauthenticating: Bool = false
-    private var reauthPendingItem: VaultItem?
+    @Published var pendingApproval: VaultApproval?
 
     // MARK: - Vault Reset
     @Published var showResetConfirmation: Bool = false
@@ -304,22 +323,28 @@ final class VaultViewModel: ObservableObject {
     // MARK: - Search
     @Published var isSearchFocused: Bool = false
 
-    private let storage = StorageService.shared
-    private let encryption = EncryptionService.shared
+    let storage: StorageService
+    let quickUnlock: QuickUnlocking
+    let clipboard: ClipboardService
     private var cancellables = Set<AnyCancellable>()
     private var autoSaveDebounce: AnyCancellable?
     private var settingsAutoSave: AnyCancellable?
+    private var recordsChanged = false
+    private var savedSettings: VaultSettings?
 
     /// Reference to settings VM so we can persist settings with vault
     weak var settingsViewModel: SettingsViewModel?
 
     // MARK: - Init
 
-    init() {
-        // Restore persisted brute-force counter across app restarts
-        failedAttempts = BruteForceState.persistedFailedAttempts
+    init(storage: StorageService = .shared, quickUnlock: QuickUnlocking = KeychainService.shared,
+         clipboard: ClipboardService = .shared, preferences: UserDefaults = .standard) {
+        self.storage = storage
+        self.quickUnlock = quickUnlock
+        self.clipboard = clipboard
+        self.retry = RetryState(preferences)
         checkFirstLaunch()
-        restoreLockoutIfNeeded()
+        renewLockoutTimer()
     }
 
     /// Determines whether to show lock screen or setup screen.
@@ -457,8 +482,9 @@ final class VaultViewModel: ObservableObject {
     // Breach detection (HIBP)
     @Published var compromisedItemIDs: Set<UUID> = []
     @Published var breachOccurrences: [UUID: Int] = [:]  // itemID -> breach count
-    @Published var isCheckingBreaches: Bool = false
-    @Published var breachCheckError: String = ""
+    @Published var breachStatus: BreachStatus = .disabled
+    @Published var breachCheckedAt: [UUID: Date] = [:]
+    var breachTransport: HIBPService.Transport = HIBPService.send
     @Published var lastBreachCheckDate: Date? = nil
     private var breachCheckTask: Task<Void, Never>?
 
@@ -533,33 +559,79 @@ final class VaultViewModel: ObservableObject {
         recomputeHealth()
     }
 
-    /// Check all vault passwords against HIBP breach database.
-    /// Only runs if the user has opted in via Settings.
-    func runBreachCheck() {
-        guard settingsViewModel?.breachCheckEnabled == true else { return }
+    var mayShowAllClear: Bool {
+        breachStatus.complete && flaggedItemIDs.isEmpty
+    }
 
+    func stopBreachCheck() {
         breachCheckTask?.cancel()
-        breachCheckTask = Task { @MainActor in
-            isCheckingBreaches = true
-            breachCheckError = ""
+        breachCheckTask = nil
+        breachStatus = .disabled
+        lastBreachCheckDate = nil
+        breachCheckedAt = [:]
+        compromisedItemIDs = []
+        breachOccurrences = [:]
+        recomputeHealth()
+    }
 
-            let loginItems = activeItems.compactMap { item -> (id: UUID, password: String)? in
-                guard item.type == .login, let pw = item.password, !pw.isEmpty else { return nil }
-                return (id: item.id, password: pw)
+    private func invalidateBreachResults(previous: [VaultItem]) {
+        guard isUnlocked, breachStatus != .disabled else { return }
+        var before: [UUID: String] = [:]
+        for item in previous where item.type == .login && item.deletedAt == nil && !(item.password ?? "").isEmpty {
+            before[item.id] = item.password
+        }
+        let current = checkableLogins
+        // HIBP hashes the exact UTF-8 bytes. Canonically equivalent strings
+        // can have different encodings and must be checked separately.
+        let unchanged = Set(current.compactMap { entry -> UUID? in
+            guard let prior = before[entry.id], prior.utf8.elementsEqual(entry.password.utf8) else { return nil }
+            return entry.id
+        })
+        guard unchanged.count != before.count || unchanged.count != current.count else { return }
+        breachCheckTask?.cancel()
+        breachStatus = current.isEmpty ? .empty : .pending
+        lastBreachCheckDate = nil
+        compromisedItemIDs.formIntersection(unchanged)
+        breachOccurrences = breachOccurrences.filter { unchanged.contains($0.key) }
+        breachCheckedAt = breachCheckedAt.filter { unchanged.contains($0.key) }
+    }
+
+    private var checkableLogins: [(id: UUID, password: String)] {
+        activeItems.compactMap { item in
+            guard item.type == .login, let password = item.password, !password.isEmpty else { return nil }
+            return (item.id, password)
+        }
+    }
+
+    func runBreachCheck() {
+        guard isUnlocked, settingsViewModel?.breachCheckEnabled == true else {
+            stopBreachCheck()
+            return
+        }
+        breachCheckTask?.cancel()
+        let logins = checkableLogins
+        guard !logins.isEmpty else { breachStatus = .empty; return }
+        let session = sessionID
+        breachStatus = .checking
+        breachCheckTask = Task { @MainActor [weak self, breachTransport] in
+            let counts = await HIBPService.checkVault(items: logins, transport: breachTransport)
+            guard let self, !Task.isCancelled, self.isUnlocked, self.sessionID == session,
+                  self.settingsViewModel?.breachCheckEnabled == true else { return }
+            let now = Date()
+            for (id, count) in counts {
+                self.breachCheckedAt[id] = now
+                self.breachOccurrences[id] = count > 0 ? count : nil
             }
-
-            let results = await HIBPService.checkVault(items: loginItems)
-
-            guard !Task.isCancelled else {
-                isCheckingBreaches = false
-                return
+            self.compromisedItemIDs = Set(self.breachOccurrences.keys)
+            if counts.count == logins.count {
+                self.breachStatus = .complete(logins.count)
+                self.lastBreachCheckDate = now
+            } else if counts.isEmpty {
+                self.breachStatus = .failed(logins.count)
+            } else {
+                self.breachStatus = .partial(checked: counts.count, total: logins.count)
             }
-
-            compromisedItemIDs = Set(results.map(\.itemID))
-            breachOccurrences = Dictionary(uniqueKeysWithValues: results.map { ($0.itemID, $0.occurrences) })
-            lastBreachCheckDate = Date()
-            isCheckingBreaches = false
-            recomputeHealth()
+            self.recomputeHealth()
         }
     }
 
@@ -572,304 +644,7 @@ final class VaultViewModel: ObservableObject {
         selectedItemID = id
     }
 
-    // MARK: - Secret Key Display
-
-    /// Formats the current Secret Key for display. Returns nil if no key exists.
-    var formattedSecretKey: String? {
-        guard let keyData = SecretKeyService.shared.retrieveSecretKey() else { return nil }
-        return SecretKeyService.formatForDisplay(keyData)
-    }
-
-    func copySecretKey() {
-        guard let formatted = formattedSecretKey else { return }
-        ClipboardService.shared.copy(formatted, clearAfter: 60)
-        copiedField = "secretKey"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            if self?.copiedField == "secretKey" { self?.copiedField = nil }
-        }
-    }
-
-    func dismissSecretKeyDisplay() {
-        showSecretKey = false
-        displayedSecretKey = ""
-    }
-
-    // MARK: - First Launch: Create Master Password (v2 — Argon2id + Secret Key)
-
-    func createMasterPassword() {
-        // Safety: refuse to overwrite an existing vault
-        guard !storage.vaultFileExists else {
-            setupError = "A vault already exists. Use \"Start Fresh\" from the lock screen first."
-            return
-        }
-
-        let password = setupPassword.trimmingCharacters(in: .whitespaces)
-        let confirm = setupConfirm.trimmingCharacters(in: .whitespaces)
-        setupPassword = ""
-        setupConfirm = ""
-
-        guard !password.isEmpty else {
-            setupError = "Password cannot be empty"
-            return
-        }
-        guard password.count >= 12 else {
-            setupError = "Password must be at least 12 characters"
-            return
-        }
-        guard PasswordStrength.calculate(password) >= PasswordStrength.minimumRequired else {
-            setupError = "Password is too weak — use a mix of upper/lowercase, numbers, and symbols"
-            return
-        }
-        guard password == confirm else {
-            setupError = "Passwords do not match"
-            return
-        }
-
-        isLoading = true
-        setupError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let (vaultData, secretKey) = try self.storage.createNewVault(masterPassword: password)
-                let secretKeyDisplay = SecretKeyService.formatForDisplay(secretKey)
-                DispatchQueue.main.async {
-                    self.items = vaultData.items
-                    self.categories = vaultData.categories
-                    self.notes = vaultData.notes
-                    self.noteTags = vaultData.noteTags
-                    self.tasks = vaultData.tasks
-                    self.settingsViewModel?.loadFromVaultSettings(vaultData.settings)
-                    self.isUnlocked = true
-                    self.isLoading = false
-                    self.setupAutoSave()
-
-                    // Show Secret Key to user
-                    self.displayedSecretKey = secretKeyDisplay
-                    self.showSecretKey = true
-
-                    if self.isOnboarding {
-                        self.onboardingPasswordCreated = true
-                    } else {
-                        self.currentScreen = .vault
-                        self.currentPanel = .list
-                        self.showFavoritesOnly = self.settingsViewModel?.defaultFavoritesFilter ?? false
-                        self.sortOption = self.settingsViewModel?.defaultSortOption ?? .newestFirst
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.setupError = "Failed to create vault: \(error.localizedDescription)"
-                    self.isLoading = false
-                }
-            }
-        }
-    }
-
-    // MARK: - Unlock
-
-    /// Progressive lockout delay: 0, 0, 0, 2s, 4s, 8s, 16s, 30s, 30s, ...
-    private func lockoutDuration(for attempts: Int) -> Int {
-        guard attempts >= 3 else { return 0 }
-        return min(30, Int(pow(2.0, Double(attempts - 2))))
-    }
-
-    func unlock() {
-        let password = masterPasswordInput
-        masterPasswordInput = ""
-
-        guard !password.isEmpty else {
-            triggerLockError("Enter your master password")
-            return
-        }
-
-        guard !isLockedOut else { return }
-
-        isLoading = true
-        lockError = false
-        lockErrorMessage = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let (vaultData, needsMigration) = try self.storage.unlockVault(masterPassword: password)
-                DispatchQueue.main.async {
-                    self.failedAttempts = 0
-                    BruteForceState.lockoutEndDate = nil
-                    self.items = vaultData.items
-                    self.categories = vaultData.categories
-                    self.notes = vaultData.notes
-                    self.noteTags = vaultData.noteTags
-                    self.tasks = vaultData.tasks
-                    self.settingsViewModel?.loadFromVaultSettings(vaultData.settings)
-                    self.isUnlocked = true
-                    self.isLoading = false
-                    self.currentScreen = .vault
-                    self.currentPanel = .list
-                    self.showFavoritesOnly = self.settingsViewModel?.defaultFavoritesFilter ?? false
-                    self.lockError = false
-                    self.biometricFailed = false
-                    self.needsSecretKeyRecovery = false
-                    self.setupAutoSave()
-
-                    // Refresh biometric key (must run before sync check so
-                    // the key is re-stored under the current access group)
-                    if self.settingsViewModel?.biometricEnabled == true,
-                       var keyData = self.encryption.currentKeyData {
-                        KeychainService.shared.storeDerivedKey(keyData)
-                        keyData.resetBytes(in: 0..<keyData.count)
-                        KeychainService.biometricEnabledFlag = true
-                    }
-
-                    // Sync biometric state: if store failed, disable biometric
-                    if self.settingsViewModel?.biometricEnabled == true &&
-                       !KeychainService.shared.hasDerivedKey {
-                        self.settingsViewModel?.biometricEnabled = false
-                        KeychainService.biometricEnabledFlag = false
-                    }
-
-                    // If v1 vault, migrate to v2 (Argon2id + Secret Key)
-                    if needsMigration {
-                        self.migrateToV2(password: password, vaultData: vaultData)
-                    }
-                }
-            } catch let error as EncryptionError where error == .secretKeyMissing {
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.needsSecretKeyRecovery = true
-                    self.triggerLockError("Secret Key not found — enter it from your Emergency Kit")
-                }
-            } catch let error as EncryptionError where error == .invalidPassword {
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.failedAttempts += 1
-                    let delay = self.lockoutDuration(for: self.failedAttempts)
-                    if delay > 0 {
-                        self.startLockout(seconds: delay)
-                        self.triggerLockError("Incorrect password — try again in \(delay)s")
-                    } else {
-                        self.triggerLockError("Incorrect password")
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.triggerLockError("Unlock failed: \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    // MARK: - Secret Key Recovery Unlock
-
-    func unlockWithRecoveredSecretKey() {
-        let password = masterPasswordInput
-        let skInput = secretKeyRecoveryInput
-        masterPasswordInput = ""
-        secretKeyRecoveryInput = ""
-
-        guard !password.isEmpty else {
-            secretKeyRecoveryError = "Enter your master password"
-            return
-        }
-        guard !skInput.isEmpty else {
-            secretKeyRecoveryError = "Enter your Secret Key"
-            return
-        }
-        guard let secretKey = SecretKeyService.parseFromDisplay(skInput) else {
-            secretKeyRecoveryError = "Invalid Secret Key format"
-            return
-        }
-
-        isLoading = true
-        secretKeyRecoveryError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let vaultData = try self.storage.unlockVault(masterPassword: password, recoveredSecretKey: secretKey)
-                DispatchQueue.main.async {
-                    self.failedAttempts = 0
-                    self.items = vaultData.items
-                    self.categories = vaultData.categories
-                    self.notes = vaultData.notes
-                    self.noteTags = vaultData.noteTags
-                    self.tasks = vaultData.tasks
-                    self.settingsViewModel?.loadFromVaultSettings(vaultData.settings)
-                    self.isUnlocked = true
-                    self.isLoading = false
-                    self.currentScreen = .vault
-                    self.currentPanel = .list
-                    self.needsSecretKeyRecovery = false
-                    self.setupAutoSave()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.secretKeyRecoveryError = "Incorrect password or Secret Key"
-                }
-            }
-        }
-    }
-
-    // MARK: - V1 → V2 Migration
-
-    /// Migrates a v1 vault to v2 (Argon2id + Secret Key) in the background.
-    /// Called after a successful v1 unlock while the password is still available.
-    private func migrateToV2(password: String, vaultData: VaultData) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let secretKey = try self.storage.migrateToV2(masterPassword: password, vault: vaultData)
-                let display = SecretKeyService.formatForDisplay(secretKey)
-
-                // Update biometric key with the new derived key
-                if self.settingsViewModel?.biometricEnabled == true,
-                   var keyData = self.encryption.currentKeyData {
-                    KeychainService.shared.storeDerivedKey(keyData)
-                    keyData.resetBytes(in: 0..<keyData.count)
-                }
-
-                DispatchQueue.main.async {
-                    self.displayedSecretKey = display
-                    self.showSecretKey = true
-                }
-            } catch {
-                logger.error("V2 migration failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-    }
-
-    private func startLockout(seconds: Int) {
-        isLockedOut = true
-        lockoutRemainingSeconds = seconds
-        BruteForceState.lockoutEndDate = Date().addingTimeInterval(Double(seconds))
-        lockoutTimer?.invalidate()
-        lockoutTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self = self else { timer.invalidate(); return }
-            self.lockoutRemainingSeconds -= 1
-            if self.lockoutRemainingSeconds <= 0 {
-                timer.invalidate()
-                self.lockoutTimer = nil
-                self.isLockedOut = false
-                BruteForceState.lockoutEndDate = nil
-            }
-        }
-    }
-
-    /// Restores an active lockout that was interrupted by an app restart.
-    private func restoreLockoutIfNeeded() {
-        guard let endDate = BruteForceState.lockoutEndDate else { return }
-        let remaining = Int(endDate.timeIntervalSinceNow.rounded(.up))
-        if remaining > 0 {
-            startLockout(seconds: remaining)
-        } else {
-            // Lockout expired while app was closed — clear it
-            BruteForceState.lockoutEndDate = nil
-        }
-    }
-
-    private func triggerLockError(_ message: String) {
+    func triggerLockError(_ message: String) {
         lockError = true
         lockErrorMessage = message
         shakeError = true
@@ -878,131 +653,151 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Lock
+    // MARK: - Session lifetime
 
     func lock() {
-        persistVault()
-
-        // Re-store key with current SecAccessControl (biometric ACL) before wiping.
-        // Migrates pre-audit keys that lack biometric protection.
-        if self.settingsViewModel?.biometricEnabled == true,
-           var keyData = encryption.currentKeyData {
-            KeychainService.shared.storeDerivedKey(keyData)
-            keyData.resetBytes(in: 0..<keyData.count)
+        let saved = saveChangesIfNeeded()
+        endSession()
+        if !saved {
+            triggerLockError("Your latest edits could not be saved. Check free space and the vault location.")
         }
+    }
 
+    func endSession() {
+        sessionID = UUID()
+        authorizationID = nil
+        quickUnlock.cancel()
+        autoSaveDebounce?.cancel()
+        settingsAutoSave?.cancel()
+        recordsChanged = false
+        savedSettings = nil
+        healthDebounce?.cancel()
+        toastWorkItem?.cancel()
         storage.lockVault()
-
         isUnlocked = false
-        currentScreen = .lock
+        isLoading = false
+        showBiometricPrompt = false
+        showEnableBiometricPrompt = false
+        currentScreen = storage.vaultFileExists ? .lock : .setup
+        currentPanel = .list
         selectedItemID = nil
+        selectedNoteID = nil
         searchText = ""
-        browserSite = nil  // also clears any "Save site?" offer
+        clearBrowserContext()
+        siteAliasOffer = nil
+        siteAliasOffersAsked = []
         activeCategory = "all"
         typeFilter = nil
-        currentPanel = .list
-
         items = []
         categories = []
         notes = []
         noteTags = []
         tasks = []
-        selectedNoteID = nil
+        newTaskText = ""
+        deletedTasksForUndo = []
         noteSearchText = ""
+        newTagName = ""
+        newNoteTagName = ""
         activeNoteTag = "all"
         showNoteFavoritesOnly = false
+        showExpandedNote = false
+        showFindInNote = false
+        openHeaderMenu = nil
+        openTaskDateMenu = nil
+        openTaskDatePicker = nil
+        showTodoScopeDatePicker = false
         masterPasswordInput = ""
-
-        // Clear sensitive add-new fields
-        newPassword = ""
-        newCardNumber = ""
-        newCvv = ""
-        newCardNotes = ""
-        newNoteText = ""
-        newTotpSecret = ""
-        newLoginNotes = ""
-
-        // Clear sensitive edit fields
-        editPassword = ""
-        editCardNumber = ""
-        editCvv = ""
-        editCardNotes = ""
-        editNoteText = ""
-        editTotpSecret = ""
-        editLoginNotes = ""
+        setupPassword = ""
+        setupConfirm = ""
+        onboardingPasswordCreated = false
+        isOnboarding = currentScreen == .setup
+        needsSecretKeyRecovery = false
+        secretKeyRecoveryInput = ""
+        secretKeyRecoveryError = ""
+        dismissSecretKeyDisplay()
+        secretStorageDescription = "Unknown"
+        needsKeyStorageRetry = false
+        securityNotice = ""
+        showPassword = false
+        showCardNumber = false
+        showCVV = false
+        resetNewItem()
         isEditingItem = false
-
-        // Clear re-auth state
-        showReauthPrompt = false
-        reauthPassword = ""
-        reauthError = ""
-        reauthPendingItem = nil
-
-        // Clear sensitive export/change-password fields
-        exportPasswordInput = ""
-        exportPasswordConfirm = ""
-        csvExportMasterPassword = ""
-        changeOldPassword = ""
-        changeNewPassword = ""
-        changeConfirmPassword = ""
-
-        // Clear clipboard if it still holds a copied secret
-        ClipboardService.shared.forceClearIfOwned()
-
-        autoSaveDebounce?.cancel()
-        autoSaveDebounce = nil
-        healthDebounce?.cancel()
-        healthDebounce = nil
-        breachCheckTask?.cancel()
-        breachCheckTask = nil
-        compromisedItemIDs = []
-        breachOccurrences = [:]
-        isCheckingBreaches = false
-        lastBreachCheckDate = nil
+        cancelReauth()
+        cancelImport()
+        cancelExport()
+        settingsViewModel?.showImportSuccess = false
+        settingsViewModel?.showExportSuccess = false
+        resetChangePassword()
+        cancelReset()
+        cancelStartFresh()
+        toastMessage = nil
+        toastCanUndo = false
+        copiedField = nil
+        clipboard.forceClearIfOwned()
+        stopBreachCheck()
     }
 
-    // MARK: - Persist Vault (encrypt & write to disk)
+    func snapshot() -> VaultData {
+        VaultData(items: items, categories: categories, settings: settingsViewModel?.toVaultSettings() ?? .defaults,
+                  notes: notes, noteTags: noteTags, tasks: tasks)
+    }
 
-    func persistVault() {
-        guard isUnlocked, encryption.hasKey else { return }
+    /// A read-only session must not overwrite the previous recovery copy.
+    /// Track changes immediately so locking before the debounce still saves edits.
+    func markSaved(_ settings: VaultSettings) {
+        recordsChanged = false
+        savedSettings = settings
+    }
 
-        let settings = settingsViewModel?.toVaultSettings() ?? VaultSettings.defaults
-        let vault = VaultData(items: items, categories: categories, settings: settings, notes: notes, noteTags: noteTags, tasks: tasks)
+    @discardableResult
+    private func saveChangesIfNeeded() -> Bool {
+        guard isUnlocked, recordsChanged || settingsViewModel?.toVaultSettings() != savedSettings else {
+            return true
+        }
+        return persistVault()
+    }
 
+    @discardableResult
+    func persistVault() -> Bool {
+        guard isUnlocked, storage.hasKey else { return true }
         do {
-            try storage.saveVault(vault)
+            let value = snapshot()
+            try storage.saveVault(value)
+            markSaved(value.settings)
+            return true
         } catch {
-            logger.error("Failed to persist vault: \(error.localizedDescription, privacy: .public)")
+            securityNotice = "Changes could not be saved. Check your disk and vault location."
+            return false
         }
     }
 
-    private func setupAutoSave() {
+    func setupAutoSave() {
         autoSaveDebounce?.cancel()
 
         autoSaveDebounce = Publishers.MergeMany(
-            $items.map { _ in () }.eraseToAnyPublisher(),
-            $categories.map { _ in () }.eraseToAnyPublisher(),
-            $notes.map { _ in () }.eraseToAnyPublisher(),
-            $noteTags.map { _ in () }.eraseToAnyPublisher(),
-            $tasks.map { _ in () }.eraseToAnyPublisher()
+            $items.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $categories.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $notes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $noteTags.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $tasks.dropFirst().map { _ in () }.eraseToAnyPublisher()
         )
-        .dropFirst()
+        .handleEvents(receiveOutput: { [weak self] _ in self?.recordsChanged = true })
         .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
         .sink { [weak self] _ in
-            self?.persistVault()
+            self?.saveChangesIfNeeded()
         }
 
         settingsAutoSave?.cancel()
         settingsAutoSave = settingsViewModel?.objectWillChange
             .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                self?.persistVault()
+                self?.saveChangesIfNeeded()
             }
 
         setupHealthMonitor()
         migrateSecureNotesToNotes()
         purgeExpiredTrash()
-        SecretKeyService.shared.migrateToSecureEnclaveIfNeeded()
         runBreachCheck()
     }
 
@@ -1016,10 +811,9 @@ final class VaultViewModel: ObservableObject {
     }
 
     func copyToClipboard(_ value: String, fieldName: String) {
-        let clearSeconds = settingsViewModel?.clipboardClearEnabled == true
-            ? Int(settingsViewModel?.clipboardClearSeconds ?? 30)
-            : nil
-        ClipboardService.shared.copy(value, clearAfter: clearSeconds)
+        guard isUnlocked, !value.isEmpty else { return }
+        let clearSeconds = settingsViewModel?.clipboardDelay
+        clipboard.copy(value, clearAfter: clearSeconds)
         copiedField = fieldName
 
         // Snappy on-screen confirmation toast.
@@ -1060,6 +854,7 @@ final class VaultViewModel: ObservableObject {
 
     /// Maps an internal copy field name to a human-readable label for toasts.
     private static func toastLabel(for fieldName: String) -> String {
+        if fieldName == "generated" { return "Password" }
         if fieldName.hasPrefix("qa-user") || fieldName == "user" { return "Username" }
         if fieldName.hasPrefix("qa-pass") || fieldName == "pass" || fieldName.hasPrefix("hist-") { return "Password" }
         if fieldName.hasPrefix("qa-card") || fieldName == "cardnum" { return "Card number" }
@@ -1119,7 +914,7 @@ final class VaultViewModel: ObservableObject {
     // MARK: - Add New Item
 
     func saveNewItem() {
-        guard canSaveNewItem else { return }
+        guard isUnlocked, !newSaved, canSaveNewItem else { return }
 
         let item: VaultItem
         switch newType {
@@ -1136,9 +931,11 @@ final class VaultViewModel: ObservableObject {
         items.insert(item, at: 0)
         newSaved = true
 
+        let session = sessionID
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.currentPanel = .list
-            self?.resetNewItem()
+            guard let self, self.isUnlocked, self.sessionID == session, self.newSaved else { return }
+            if self.currentPanel == .addNew { self.currentPanel = .list }
+            self.resetNewItem()
         }
     }
 
@@ -1168,7 +965,7 @@ final class VaultViewModel: ObservableObject {
         let category = activeCategory
         navigateToPanel(.addNew)  // resets the form, so pre-fill after
         newType = .login
-        newUrl = "https://\(site.host)"
+        newUrl = site.origin
         newName = Self.suggestedLoginName(for: site)
         if categoryFor(key: category) != nil { newCategory = category }
     }
@@ -1821,19 +1618,39 @@ final class VaultViewModel: ObservableObject {
 
     func purgeExpiredTrash() {
         let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
-        items.removeAll { item in
-            if let deletedAt = item.deletedAt, deletedAt < cutoff { return true }
-            return false
+        let expired: (Date?) -> Bool = { $0.map { $0 < cutoff } ?? false }
+        if items.contains(where: { expired($0.deletedAt) }) {
+            items.removeAll { expired($0.deletedAt) }
         }
-        notes.removeAll { note in
-            if let deletedAt = note.deletedAt, deletedAt < cutoff { return true }
-            return false
+        if notes.contains(where: { expired($0.deletedAt) }) {
+            notes.removeAll { expired($0.deletedAt) }
         }
     }
 
     // MARK: - Edit Item
 
+    private func clearEditDraft() {
+        editingItemID = nil
+        editName = ""
+        editUrl = ""
+        editUsername = ""
+        editCategory = ""
+        editCardType = ""
+        editCardHolder = ""
+        editExpiry = ""
+        editPassword = ""
+        editCardNumber = ""
+        editCvv = ""
+        editCardNotes = ""
+        editNoteText = ""
+        editTotpSecret = ""
+        editLoginNotes = ""
+        showEditPassword = false
+    }
+
     func startEditing(_ item: VaultItem) {
+        guard isUnlocked, item.id == selectedItemID else { return }
+        editingItemID = item.id
         editName = item.name
         editUrl = item.url ?? ""
         editUsername = item.username ?? ""
@@ -1853,7 +1670,7 @@ final class VaultViewModel: ObservableObject {
     }
 
     func saveEditedItem() {
-        guard let id = selectedItemID,
+        guard isUnlocked, isEditingItem, let id = selectedItemID, editingItemID == id,
               let idx = items.firstIndex(where: { $0.id == id }) else { return }
 
         items[idx].name = editName
@@ -1865,7 +1682,7 @@ final class VaultViewModel: ObservableObject {
             // Track password history if password changed
             if let oldPassword = items[idx].password,
                !oldPassword.isEmpty,
-               editPassword != oldPassword {
+               !editPassword.utf8.elementsEqual(oldPassword.utf8) {
                 let entry = PasswordHistoryEntry(password: oldPassword)
                 var history = items[idx].previousPasswords ?? []
                 history.insert(entry, at: 0)
@@ -1895,116 +1712,6 @@ final class VaultViewModel: ObservableObject {
         isEditingItem = false
     }
 
-    // MARK: - Edit Re-authentication
-
-    func requestEditWithReauth(_ item: VaultItem) {
-        // Re-auth on edit is opt-in (Settings → "Require authentication to edit").
-        guard settingsViewModel?.requireAuthToEdit == true else {
-            startEditing(item)
-            return
-        }
-
-        // Non-login items or logins without passwords don't need re-auth
-        guard item.type == .login, let pw = item.password, !pw.isEmpty else {
-            startEditing(item)
-            return
-        }
-
-        // Try Touch ID first if enabled
-        if settingsViewModel?.biometricEnabled == true,
-           BiometricService.shared.isBiometricAvailable {
-            BiometricService.shared.authenticate(reason: "Authenticate to edit credentials") { [weak self] success, _ in
-                if success {
-                    self?.startEditing(item)
-                } else {
-                    // Fall back to password prompt
-                    self?.reauthPendingItem = item
-                    self?.reauthPassword = ""
-                    self?.reauthError = ""
-                    self?.showReauthPrompt = true
-                }
-            }
-        } else {
-            // No biometric — show password prompt
-            reauthPendingItem = item
-            reauthPassword = ""
-            reauthError = ""
-            showReauthPrompt = true
-        }
-    }
-
-    func confirmReauth() {
-        guard let item = reauthPendingItem else { return }
-        let password = reauthPassword
-        reauthPassword = ""
-
-        guard !password.isEmpty else {
-            reauthError = "Enter your master password"
-            return
-        }
-
-        isReauthenticating = true
-        reauthError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-
-            guard let saltData = try? self.storage.readSalt(),
-                  let vaultData = try? self.storage.readEncryptedVaultDataForVerification(),
-                  let version = try? self.storage.readVaultVersion() else {
-                DispatchQueue.main.async {
-                    self.reauthError = "Verification failed"
-                    self.isReauthenticating = false
-                }
-                return
-            }
-
-            let secretKey = SecretKeyService.shared.retrieveSecretKey()
-            guard let testKey = EncryptionService.deriveKeyStandalone(
-                from: password, salt: saltData, version: version, secretKey: secretKey
-            ) else {
-                DispatchQueue.main.async {
-                    self.reauthError = "Verification failed"
-                    self.isReauthenticating = false
-                }
-                return
-            }
-
-            let verified: Bool
-            if let box = try? AES.GCM.SealedBox(combined: vaultData.primary),
-               let _ = try? AES.GCM.open(box, using: testKey) {
-                verified = true
-            } else if let box = try? AES.GCM.SealedBox(combined: vaultData.fallback),
-                      let _ = try? AES.GCM.open(box, using: testKey) {
-                verified = true
-            } else {
-                verified = false
-            }
-
-            guard verified else {
-                DispatchQueue.main.async {
-                    self.reauthError = "Incorrect password"
-                    self.isReauthenticating = false
-                }
-                return
-            }
-
-            DispatchQueue.main.async {
-                self.isReauthenticating = false
-                self.showReauthPrompt = false
-                self.reauthPendingItem = nil
-                self.startEditing(item)
-            }
-        }
-    }
-
-    func cancelReauth() {
-        showReauthPrompt = false
-        reauthPassword = ""
-        reauthError = ""
-        reauthPendingItem = nil
-    }
-
     // MARK: - Card Input Formatting
 
     static func formatCardNumber(_ input: String) -> String {
@@ -2029,674 +1736,5 @@ final class VaultViewModel: ObservableObject {
 
     static func formatCVV(_ input: String) -> String {
         String(input.filter(\.isNumber).prefix(3))
-    }
-
-    // MARK: - Import
-
-    func startImport() {
-        importError = ""
-        importPreview = nil
-        importProgress = ""
-        importCategory = ""
-
-        guard let url = ImportService.shared.showOpenPanel() else { return }
-
-        let ext = url.pathExtension.lowercased()
-
-        if ext == "knox" || ext == "flapsy" {
-            showImportPreview = true
-            importPreview = ImportService.ImportResult(items: [], format: .knoxBackup)
-            importPreview?.format = .knoxBackup
-            _pendingImportURL = url
-            return
-        }
-
-        isImporting = true
-        showImportPreview = true
-        importProgress = "Reading file\u{2026}"
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let result = try ImportService.shared.importFromFile(url) { progress in
-                    DispatchQueue.main.async {
-                        self?.importProgress = progress
-                    }
-                }
-                DispatchQueue.main.async {
-                    self?.isImporting = false
-                    self?.importProgress = ""
-                    if result.items.isEmpty {
-                        self?.importError = "No items found in file"
-                    } else {
-                        self?.importPreview = result
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.isImporting = false
-                    self?.importProgress = ""
-                    self?.importError = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private var _pendingImportURL: URL?
-
-    func decryptKnoxBackup(password: String) {
-        guard let url = _pendingImportURL else {
-            importError = "No file selected"
-            return
-        }
-
-        isImporting = true
-        importError = ""
-        importProgress = "Decrypting backup\u{2026}"
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let result = try ImportService.shared.importFromFile(url, password: password)
-                DispatchQueue.main.async {
-                    self?.importPreview = result
-                    self?.isImporting = false
-                    self?.importProgress = ""
-                    if result.items.isEmpty {
-                        self?.importError = "Backup contains no items"
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.importError = error.localizedDescription
-                    self?.isImporting = false
-                    self?.importProgress = ""
-                }
-            }
-        }
-    }
-
-    func confirmImport() {
-        guard let preview = importPreview, !preview.items.isEmpty || !preview.appNotes.isEmpty else { return }
-
-        // Merge note tags first (so imported notes keep their tag), skipping
-        // any tag key that already exists.
-        if !preview.appNoteTags.isEmpty {
-            let existingTagKeys = Set(noteTags.map(\.key))
-            let freshTags = preview.appNoteTags.filter { !existingTagKeys.contains($0.key) }
-            if !freshTags.isEmpty {
-                noteTags.append(contentsOf: freshTags)
-            }
-        }
-
-        // Merge standalone Notes-app notes (from .knox backups), skipping
-        // any whose id already exists so re-importing your own backup is safe.
-        if !preview.appNotes.isEmpty {
-            let existingNoteIDs = Set(notes.map(\.id))
-            let freshNotes = preview.appNotes.filter { !existingNoteIDs.contains($0.id) }
-            if !freshNotes.isEmpty {
-                notes.insert(contentsOf: freshNotes, at: 0)
-            }
-        }
-
-        // If the backup contained only notes (no items), finish here.
-        guard !preview.items.isEmpty else {
-            showImportPreview = false
-            importPreview = nil
-            _pendingImportURL = nil
-            exportPasswordInput = ""
-            settingsViewModel?.showImportSuccess = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.settingsViewModel?.showImportSuccess = false
-            }
-            return
-        }
-
-        isImporting = true
-        importProgress = "Deduplicating\u{2026}"
-
-        let existingItems = items
-        let chosenCategory = importCategory
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var incoming = preview.items
-
-            // Apply chosen category if user selected one
-            if !chosenCategory.isEmpty {
-                for i in incoming.indices {
-                    incoming[i].category = chosenCategory
-                }
-            }
-
-            let deduplicated = ImportService.shared.deduplicateItems(
-                incoming: incoming,
-                existing: existingItems
-            )
-
-            let total = deduplicated.count
-            // Batch items to avoid a single massive SwiftUI diff
-            let batchSize = 100
-            var offset = 0
-
-            while offset < total {
-                let end = min(offset + batchSize, total)
-                let batch = Array(deduplicated[offset..<end])
-                let current = end
-
-                DispatchQueue.main.sync {
-                    self?.importProgress = "Importing \(current) of \(total)\u{2026}"
-                    self?.items.append(contentsOf: batch)
-                }
-
-                offset = end
-            }
-
-            DispatchQueue.main.async {
-                // Imported secure notes (1Password, Bitwarden, older backups) go to Notes
-                self?.migrateSecureNotesToNotes()
-                self?.isImporting = false
-                self?.importProgress = ""
-                self?.importCategory = ""
-                self?.showImportPreview = false
-                self?.importPreview = nil
-                self?._pendingImportURL = nil
-                self?.exportPasswordInput = ""
-
-                self?.settingsViewModel?.showImportSuccess = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                    self?.settingsViewModel?.showImportSuccess = false
-                }
-            }
-        }
-    }
-
-    func cancelImport() {
-        showImportPreview = false
-        importPreview = nil
-        importError = ""
-        importProgress = ""
-        importCategory = ""
-        isImporting = false
-        _pendingImportURL = nil
-        exportPasswordInput = ""
-    }
-
-    // MARK: - Export
-
-    func startExportBackup() {
-        showExportSheet = true
-        exportError = ""
-        exportPasswordInput = ""
-        exportPasswordConfirm = ""
-        csvExportConfirmed = false
-        csvExportMasterPassword = ""
-    }
-
-    func exportEncryptedBackup() {
-        let pw = exportPasswordInput
-        guard !pw.isEmpty else {
-            exportError = "Password is required"
-            return
-        }
-        guard pw == exportPasswordConfirm else {
-            exportError = "Passwords do not match"
-            return
-        }
-        guard pw.count >= 8 else {
-            exportError = "Password must be at least 8 characters"
-            return
-        }
-
-        guard let url = ExportService.shared.showSavePanel(format: .encryptedBackup) else { return }
-
-        let settings = settingsViewModel?.toVaultSettings() ?? VaultSettings.defaults
-        let vaultData = VaultData(items: activeItems, categories: categories, settings: settings, notes: activeNotes, noteTags: noteTags, tasks: tasks)
-
-        isExporting = true
-        exportError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                try ExportService.shared.exportEncryptedBackup(vault: vaultData, password: pw, to: url)
-                DispatchQueue.main.async {
-                    self?.isExporting = false
-                    self?.showExportSheet = false
-                    self?.exportPasswordInput = ""
-                    self?.exportPasswordConfirm = ""
-                    self?.settingsViewModel?.lastBackupDate = Date()
-                    self?.settingsViewModel?.showExportSuccess = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        self?.settingsViewModel?.showExportSuccess = false
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.exportError = error.localizedDescription
-                    self?.isExporting = false
-                }
-            }
-        }
-    }
-
-    /// Exports vault as CSV after verifying master password via standalone derivation.
-    func exportCSV() {
-        let pw = csvExportMasterPassword
-        guard !pw.isEmpty else {
-            exportError = "Enter your master password to confirm"
-            return
-        }
-
-        isExporting = true
-        exportError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-
-            guard let saltData = try? self.storage.readSalt(),
-                  let vaultData = try? self.storage.readEncryptedVaultDataForVerification(),
-                  let version = try? self.storage.readVaultVersion() else {
-                DispatchQueue.main.async {
-                    self.exportError = "Could not verify password"
-                    self.isExporting = false
-                }
-                return
-            }
-
-            // Use version-aware standalone derivation
-            let secretKey = SecretKeyService.shared.retrieveSecretKey()
-            guard let testKey = EncryptionService.deriveKeyStandalone(
-                from: pw, salt: saltData, version: version, secretKey: secretKey
-            ) else {
-                DispatchQueue.main.async {
-                    self.exportError = "Key derivation failed"
-                    self.isExporting = false
-                }
-                return
-            }
-
-            // Trial decryption (try without HMAC first, then with)
-            let exportVerified: Bool
-            if let box = try? AES.GCM.SealedBox(combined: vaultData.primary),
-               let _ = try? AES.GCM.open(box, using: testKey) {
-                exportVerified = true
-            } else if let box = try? AES.GCM.SealedBox(combined: vaultData.fallback),
-                      let _ = try? AES.GCM.open(box, using: testKey) {
-                exportVerified = true
-            } else {
-                exportVerified = false
-            }
-
-            guard exportVerified else {
-                DispatchQueue.main.async {
-                    self.exportError = "Incorrect master password"
-                    self.isExporting = false
-                }
-                return
-            }
-
-            DispatchQueue.main.async {
-                self.isExporting = false
-
-                guard let url = ExportService.shared.showSavePanel(format: .csv) else { return }
-
-                do {
-                    try ExportService.shared.exportCSV(items: self.activeItems, notes: self.activeNotes, to: url)
-                    self.showExportSheet = false
-                    self.csvExportMasterPassword = ""
-                    self.settingsViewModel?.lastBackupDate = Date()
-                    self.settingsViewModel?.showExportSuccess = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        self.settingsViewModel?.showExportSuccess = false
-                    }
-                } catch {
-                    self.exportError = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func cancelExport() {
-        showExportSheet = false
-        exportError = ""
-        exportPasswordInput = ""
-        exportPasswordConfirm = ""
-        csvExportMasterPassword = ""
-        csvExportConfirmed = false
-    }
-
-    // MARK: - Biometric Unlock
-
-    func attemptBiometricUnlock() {
-        guard BiometricService.shared.isBiometricAvailable,
-              KeychainService.biometricEnabledFlag else {
-            return
-        }
-
-        showBiometricPrompt = true
-        biometricFailed = false
-
-        // Touch ID prompt via BiometricService, then read key from Keychain
-        BiometricService.shared.authenticate(reason: "Unlock your Flapsy vault") { [weak self] success, error in
-            guard let self = self else { return }
-
-            guard success else {
-                self.showBiometricPrompt = false
-                self.biometricFailed = true
-                return
-            }
-
-            KeychainService.shared.retrieveDerivedKey { keyData in
-                self.showBiometricPrompt = false
-
-                guard let keyData = keyData else {
-                    self.biometricFailed = true
-                    return
-                }
-
-                do {
-                    let vaultData = try self.storage.unlockVault(withKeyData: keyData)
-                    self.items = vaultData.items
-                    self.categories = vaultData.categories
-                    self.notes = vaultData.notes
-                    self.noteTags = vaultData.noteTags
-                    self.tasks = vaultData.tasks
-                    self.settingsViewModel?.loadFromVaultSettings(vaultData.settings)
-                    self.isUnlocked = true
-                    self.currentScreen = .vault
-                    self.currentPanel = .list
-                    self.showFavoritesOnly = self.settingsViewModel?.defaultFavoritesFilter ?? false
-                    self.masterPasswordInput = ""
-                    self.lockError = false
-                    self.biometricFailed = false
-                    self.setupAutoSave()
-                } catch {
-                    self.biometricFailed = true
-                }
-            }
-        }
-    }
-
-    func enableBiometric() {
-        guard var keyData = encryption.currentKeyData else {
-            logger.error("enableBiometric: no derived key available")
-            return
-        }
-        let stored = KeychainService.shared.storeDerivedKey(keyData)
-        keyData.resetBytes(in: 0..<keyData.count)
-        if stored {
-            settingsViewModel?.biometricEnabled = true
-            KeychainService.biometricEnabledFlag = true
-            showEnableBiometricPrompt = false
-            persistVault()
-        } else {
-            logger.error("enableBiometric: Keychain store failed")
-            settingsViewModel?.biometricEnabled = false
-            KeychainService.biometricEnabledFlag = false
-        }
-    }
-
-    func disableBiometric() {
-        KeychainService.shared.deleteDerivedKey()
-        settingsViewModel?.biometricEnabled = false
-        KeychainService.biometricEnabledFlag = false
-        showEnableBiometricPrompt = false
-        persistVault()
-    }
-
-    func dismissBiometricPrompt() {
-        showEnableBiometricPrompt = false
-    }
-
-    // MARK: - Change Password
-
-    var changeNewPasswordStrength: Int {
-        PasswordStrength.calculate(changeNewPassword)
-    }
-
-    func changePassword() {
-        let oldPw = changeOldPassword
-        let newPw = changeNewPassword
-        let confirmPw = changeConfirmPassword
-        changeOldPassword = ""
-        changeNewPassword = ""
-        changeConfirmPassword = ""
-
-        guard !oldPw.isEmpty else {
-            changePasswordError = "Enter your current password"
-            return
-        }
-        guard newPw.count >= 12 else {
-            changePasswordError = "New password must be at least 12 characters"
-            return
-        }
-        guard PasswordStrength.calculate(newPw) >= PasswordStrength.minimumRequired else {
-            changePasswordError = "Password is too weak — use a mix of upper/lowercase, numbers, and symbols"
-            return
-        }
-        guard newPw == confirmPw else {
-            changePasswordError = "Passwords do not match"
-            return
-        }
-
-        isChangingPassword = true
-        changePasswordError = ""
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-
-            guard let saltData = try? self.storage.readSalt(),
-                  let vaultData = try? self.storage.readEncryptedVaultDataForVerification(),
-                  let version = try? self.storage.readVaultVersion() else {
-                DispatchQueue.main.async {
-                    self.changePasswordError = "Could not verify password"
-                    self.isChangingPassword = false
-                }
-                return
-            }
-
-            // Verify old password using version-aware standalone derivation
-            let secretKey = SecretKeyService.shared.retrieveSecretKey()
-            guard let testKey = EncryptionService.deriveKeyStandalone(
-                from: oldPw, salt: saltData, version: version, secretKey: secretKey
-            ) else {
-                DispatchQueue.main.async {
-                    self.changePasswordError = "Key derivation failed"
-                    self.isChangingPassword = false
-                }
-                return
-            }
-
-            // Trial decryption (try without HMAC first, then with)
-            let changePwVerified: Bool
-            if let box = try? AES.GCM.SealedBox(combined: vaultData.primary),
-               let _ = try? AES.GCM.open(box, using: testKey) {
-                changePwVerified = true
-            } else if let box = try? AES.GCM.SealedBox(combined: vaultData.fallback),
-                      let _ = try? AES.GCM.open(box, using: testKey) {
-                changePwVerified = true
-            } else {
-                changePwVerified = false
-            }
-
-            guard changePwVerified else {
-                DispatchQueue.main.async {
-                    self.changePasswordError = "Incorrect current password"
-                    self.isChangingPassword = false
-                }
-                return
-            }
-
-            // Old password verified — re-encrypt with new password (always v2)
-            do {
-                let newSalt = self.encryption.generateSalt(byteCount: 32)
-                let sk = secretKey ?? SecretKeyService.shared.generateSecretKey()
-                if secretKey == nil {
-                    SecretKeyService.shared.storeSecretKey(sk)
-                }
-
-                guard self.encryption.deriveKeyV2(from: newPw, salt: newSalt, secretKey: sk) != nil else {
-                    throw EncryptionError.keyDerivationFailed
-                }
-                try self.storage.writeSalt(newSalt)
-
-                let settings = self.settingsViewModel?.toVaultSettings() ?? VaultSettings.defaults
-                let vault = VaultData(items: self.items, categories: self.categories, settings: settings, notes: self.notes, noteTags: self.noteTags, tasks: self.tasks)
-                try self.storage.saveVault(vault)
-
-                // Always invalidate old biometric key on password change.
-                // If biometric is enabled, re-store with the new derived key.
-                // If disabled, just delete the stale key so re-enabling later
-                // won't use an outdated key.
-                if self.settingsViewModel?.biometricEnabled == true,
-                   var keyData = self.encryption.currentKeyData {
-                    KeychainService.shared.storeDerivedKey(keyData)
-                    keyData.resetBytes(in: 0..<keyData.count)
-                } else {
-                    KeychainService.shared.deleteDerivedKey()
-                }
-
-                DispatchQueue.main.async {
-                    self.isChangingPassword = false
-                    self.changePasswordSuccess = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        self.changePasswordSuccess = false
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.changePasswordError = "Failed to update password: \(error.localizedDescription)"
-                    self.isChangingPassword = false
-                }
-            }
-        }
-    }
-
-    func resetChangePassword() {
-        changeOldPassword = ""
-        changeNewPassword = ""
-        changeConfirmPassword = ""
-        changePasswordError = ""
-        changePasswordSuccess = false
-        isChangingPassword = false
-    }
-
-    // MARK: - Vault Reset
-
-    /// Permanently deletes all vault data and returns to the setup screen.
-    func resetVault() {
-        isResetting = true
-
-        // Cancel auto-save so it doesn't fire during teardown
-        autoSaveDebounce?.cancel()
-        autoSaveDebounce = nil
-
-        // Delete all persistent data (vault file, salt, keychain keys, biometric flag)
-        storage.deleteVaultFiles()
-
-        // Clear all in-memory vault state
-        items = []
-        categories = []
-        notes = []
-        noteTags = []
-        tasks = []
-        selectedNoteID = nil
-        noteSearchText = ""
-        activeNoteTag = "all"
-        showNoteFavoritesOnly = false
-        selectedItemID = nil
-        searchText = ""
-        activeCategory = "all"
-        typeFilter = nil
-        showFavoritesOnly = false
-        isUnlocked = false
-        masterPasswordInput = ""
-        lockError = false
-        lockErrorMessage = ""
-        failedAttempts = 0
-        lockoutTimer?.invalidate()
-        lockoutTimer = nil
-        isLockedOut = false
-        lockoutRemainingSeconds = 0
-
-        // Reset settings to defaults
-        settingsViewModel?.resetToDefaults()
-
-        // Reset confirmation state
-        showResetConfirmation = false
-        resetConfirmText = ""
-        isResetting = false
-
-        // Navigate to fresh setup screen
-        isOnboarding = true
-        onboardingPasswordCreated = false
-        currentPanel = .list
-        currentScreen = .setup
-    }
-
-    func cancelReset() {
-        showResetConfirmation = false
-        resetConfirmText = ""
-    }
-
-    // MARK: - Start Fresh (from Lock Screen)
-
-    /// Backs up the vault, deletes all vault data, and navigates to setup.
-    func startFresh() {
-        autoSaveDebounce?.cancel()
-        autoSaveDebounce = nil
-
-        // Backup vault then delete (keeps .bak)
-        storage.deleteVaultFilesKeepingBackup()
-
-        // Clear in-memory state
-        items = []
-        categories = []
-        notes = []
-        noteTags = []
-        tasks = []
-        selectedNoteID = nil
-        noteSearchText = ""
-        activeNoteTag = "all"
-        showNoteFavoritesOnly = false
-        selectedItemID = nil
-        searchText = ""
-        activeCategory = "all"
-        typeFilter = nil
-        showFavoritesOnly = false
-        isUnlocked = false
-        masterPasswordInput = ""
-        lockError = false
-        lockErrorMessage = ""
-        failedAttempts = 0
-        lockoutTimer?.invalidate()
-        lockoutTimer = nil
-        isLockedOut = false
-        lockoutRemainingSeconds = 0
-        needsSecretKeyRecovery = false
-        secretKeyRecoveryInput = ""
-        secretKeyRecoveryError = ""
-
-        settingsViewModel?.resetToDefaults()
-
-        // Reset Start Fresh state
-        showStartFreshConfirmation = false
-        startFreshConfirmText = ""
-
-        // Navigate to setup
-        isOnboarding = true
-        onboardingPasswordCreated = false
-        currentPanel = .list
-        currentScreen = .setup
-    }
-
-    func cancelStartFresh() {
-        showStartFreshConfirmation = false
-        startFreshConfirmText = ""
-    }
-}
-
-// MARK: - EncryptionError Equatable
-
-extension EncryptionError: Equatable {
-    static func == (lhs: EncryptionError, rhs: EncryptionError) -> Bool {
-        lhs.localizedDescription == rhs.localizedDescription
     }
 }

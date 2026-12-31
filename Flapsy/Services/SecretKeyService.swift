@@ -3,23 +3,22 @@ import Security
 
 /// Manages the 128-bit Secret Key that supplements the master password.
 ///
-/// The Secret Key adds 128 bits of entropy to key derivation, making brute-force
-/// infeasible even with a weak master password. It is stored in the Keychain
-/// (device-only, not synced) and displayed to the user once for backup.
+/// The key can be hardware-wrapped or kept in the user's Keychain. Reveal
+/// outside first-time setup requires a fresh master-password check.
 ///
 /// Key derivation chain:
 ///   passwordKey = Argon2id(password, salt)
 ///   finalKey = HKDF-SHA256(ikm: passwordKey, salt: secretKey, info: "com.knox.vault-key")
-final class SecretKeyService {
-    static let shared = SecretKeyService()
-
-    private let service = "com.knox.app"
-    private let account = "vault-secret-key"
-
-    /// Length of the Secret Key in bytes (128 bits).
+final class SecretKeyService: SecretKeyStoring {
+    static let shared = SecretKeyService(records: KeychainSecretRecords())
     static let keyLength = 16
+    private let records: SecretKeyRecords
+    private let hardware: SecureEnclaveService
 
-    private init() {}
+    init(records: SecretKeyRecords, useHardware: Bool = true) {
+        self.records = records
+        hardware = SecureEnclaveService(records: records, useHardware: useHardware)
+    }
 
     // MARK: - Generate
 
@@ -33,103 +32,107 @@ final class SecretKeyService {
         return Data(bytes)
     }
 
-    // MARK: - Storage (Secure Enclave preferred, Keychain fallback)
+    // MARK: - Storage
 
-    /// Stores the Secret Key — uses Secure Enclave wrapping if available.
-    @discardableResult
-    func storeSecretKey(_ keyData: Data) -> Bool {
-        if SecureEnclaveService.shared.isAvailable {
-            return SecureEnclaveService.shared.storeSecretKey(keyData)
-        }
-        return storePlainKey(keyData)
-    }
-
-    /// Retrieves the Secret Key — tries SE-wrapped first, then plain Keychain.
-    func retrieveSecretKey() -> Data? {
-        return SecureEnclaveService.shared.retrieveSecretKey()
-    }
-
-    /// Deletes the Secret Key from all storage (SE-wrapped and plain).
-    @discardableResult
-    func deleteSecretKey() -> Bool {
-        SecureEnclaveService.shared.deleteAll()
-        return deletePlainKey()
-    }
-
-    /// True if a Secret Key exists in any storage.
-    var hasSecretKey: Bool {
-        SecureEnclaveService.shared.hasWrappedKey || hasPlainKey
-    }
-
-    /// Attempts to migrate a plain Keychain Secret Key to SE-wrapped storage.
-    /// Called on unlock to transparently upgrade security.
-    func migrateToSecureEnclaveIfNeeded() {
-        SecureEnclaveService.shared.migrateFromPlainKey()
-    }
-
-    // MARK: - Plain Keychain Storage (internal, used as fallback)
-
-    @discardableResult
-    func storePlainKey(_ keyData: Data) -> Bool {
-        deletePlainKey()
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: keyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
-    }
-
-    func retrievePlainKey() -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
+    private var plain: Data? {
+        guard let data = try? records.read(.plain), data.count == Self.keyLength else { return nil }
         return data
     }
 
-    @discardableResult
-    func deletePlainKey() -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+    private var unwrapped: Data? {
+        guard let wrapped = try? records.read(.wrapped),
+              let data = try? hardware.unwrapSecretKey(wrapped),
+              data.count == Self.keyLength else { return nil }
+        return data
     }
 
-    var hasPlainKey: Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    func retrieveSecretKey() -> Data? { unwrapped ?? plain }
+
+    var storageDescription: String {
+        do {
+            let raw = try records.read(.plain)
+            if let raw, raw.count != Self.keyLength { return "Unknown" }
+            if let wrapped = try records.read(.wrapped) {
+                let recovered = try hardware.unwrapSecretKey(wrapped)
+                guard recovered.count == Self.keyLength else { return "Unknown" }
+                if let raw { return raw == recovered ? "Wrapped + Keychain copy" : "Unknown" }
+                return "Secure Enclave wrapped"
+            }
+            return raw == nil ? "Unavailable" : "Keychain"
+        } catch {
+            // A read error cannot establish that another copy is absent.
+            return "Unknown"
+        }
     }
 
-    /// Validates that a Secret Key has sufficient entropy by rejecting obvious
-    /// patterns: all zeros, single-byte repeats, and sequential byte values.
-    static func hasAdequateEntropy(_ keyData: Data) -> Bool {
-        guard keyData.count == keyLength else { return false }
-        if keyData.allSatisfy({ $0 == 0 }) { return false }
-        if Set(keyData).count == 1 { return false }
-        let sequential = Data(0..<UInt8(keyLength))
-        if keyData == sequential { return false }
+    private func persistWrapped(_ wrapped: Data, secret: Data, previous: Data?) throws -> Bool {
+        guard try hardware.unwrapSecretKey(wrapped) == secret else { return false }
+        try records.save(wrapped, for: .wrapped)
+        guard unwrapped == secret else {
+            if let previous { try records.save(previous, for: .wrapped) }
+            else { try records.remove(.wrapped) }
+            return false
+        }
+        // Keep the readable hardware copy if the old item cannot be removed.
+        // Report both copies in Settings and try cleanup on subsequent unlocks.
+        try? records.remove(.plain)
         return true
+    }
+
+    /// Check hardware operations before changing storage, then verify the
+    /// persisted bytes before deleting any earlier Keychain-only copy.
+    @discardableResult
+    func storeSecretKey(_ keyData: Data) -> Bool {
+        guard keyData.count == Self.keyLength else { return false }
+        do {
+            let previous = try records.read(.wrapped)
+            if hardware.isAvailable {
+                // Availability describes the Mac, not whether its device key
+                // can be used right now. A locked session or failed operation
+                // must never silently provision a Keychain-only secret.
+                let candidate = try hardware.wrapSecretKey(keyData)
+                return try persistWrapped(candidate, secret: keyData, previous: previous)
+            }
+            // Never replace a wrapped record with an unwrapped fallback,
+            // including when the existing record is temporarily inaccessible.
+            guard previous == nil else { return false }
+            try records.save(keyData, for: .plain)
+            return plain == keyData
+        } catch {
+            return false
+        }
+    }
+
+    func migrateToSecureEnclaveIfNeeded() {
+        guard hardware.isAvailable, let plain else { return }
+        do {
+            if try records.read(.wrapped) != nil {
+                if unwrapped == plain { try records.remove(.plain) }
+                return
+            }
+            // No fallback rewrite during migration. The existing key stays
+            // usable if any provisioning, persistence or readback step fails.
+            let wrapped = try hardware.wrapSecretKey(plain)
+            _ = try persistWrapped(wrapped, secret: plain, previous: nil)
+        } catch {
+            return
+        }
+    }
+
+    @discardableResult
+    func deleteSecretKey() -> Bool {
+        var removed = true
+        for record in SecretRecord.allCases {
+            do { try records.remove(record) }
+            catch { removed = false }
+        }
+        return removed
     }
 
     // MARK: - Display Format
 
     /// Formats a Secret Key as a human-readable string for the "Emergency Kit".
-    /// Format: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX (base32, grouped)
+    /// 26 Base32 characters, grouped in fives.
     static func formatForDisplay(_ keyData: Data) -> String {
         let base32 = base32Encode(keyData)
         // Group into chunks of 5 separated by dashes
@@ -148,7 +151,9 @@ final class SecretKeyService {
             .replacingOccurrences(of: "-", with: "")
             .replacingOccurrences(of: " ", with: "")
             .uppercased()
-        return base32Decode(cleaned)
+        guard cleaned.count == 26, let bytes = base32Decode(cleaned),
+              bytes.count == keyLength, base32Encode(bytes) == cleaned else { return nil }
+        return bytes
     }
 
     // MARK: - Base32 (RFC 4648)

@@ -53,10 +53,10 @@ struct NotesView: View {
         }
         // Search is always shown in the list and focused, like the vault search
         .onAppear { focusListSearch(after: 0.1) }
-        .onChange(of: vault.selectedNoteID) { id in
+        .onChange(of: vault.selectedNoteID) { _, id in
             if id == nil { focusListSearch(after: 0.35) }   // back from the editor
         }
-        .onChange(of: vault.isNoteSearchFocused) { focused in
+        .onChange(of: vault.isNoteSearchFocused) { _, focused in
             if focused {
                 vault.isNoteSearchFocused = false
                 focusListSearch(after: 0)
@@ -471,10 +471,10 @@ private struct NoteEditorView: View {
                 Rectangle().fill(theme.cardBorder).frame(height: 1)
             }
         }
-        .onChange(of: inNoteQuery) { query in
+        .onChange(of: inNoteQuery) { _, query in
             controller.runSearch(query)
         }
-        .onChange(of: vault.showFindInNote) { isOn in
+        .onChange(of: vault.showFindInNote) { _, isOn in
             if isOn {
                 inNoteSearchFocused = true
             } else {

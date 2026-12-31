@@ -27,9 +27,9 @@ final class Argon2Service {
     /// Derives a 256-bit key from password + salt using Argon2id.
     /// Returns nil on failure. Caller is responsible for wiping the returned Data.
     func deriveKey(from password: String, salt: Data) -> Data? {
-        var passwordBytes = Array(password.utf8)
+        var passwordBytes = Data(password.utf8)
         defer { passwordBytes.resetBytes(in: 0..<passwordBytes.count) }
-        return deriveKey(from: Data(passwordBytes), salt: salt)
+        return deriveKey(from: passwordBytes, salt: salt)
     }
 
     /// Derives a 256-bit key from raw password bytes + salt using Argon2id.

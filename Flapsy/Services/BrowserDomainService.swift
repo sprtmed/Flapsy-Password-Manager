@@ -10,6 +10,20 @@ struct BrowserSite: Equatable {
     let host: String
     /// Domain used for search, e.g. "goldmansachs.com".
     let domain: String
+    let scheme: String
+    let port: Int
+
+    var origin: String {
+        let defaultPort = scheme == "https" ? 443 : 80
+        return "\(scheme)://\(host)" + (port == defaultPort ? "" : ":\(port)")
+    }
+
+    /// Deliberately stricter than search. Never infer HTTPS from a bare host,
+    /// expand aliases, strip www or treat related sites as one origin.
+    func authorizesShortcut(for item: VaultItem) -> Bool {
+        guard scheme == "https", item.type == .login, let url = item.url else { return false }
+        return BrowserDomainService.site(fromURL: url) == self
+    }
 }
 
 /// Reads the domain of the active tab in the frontmost browser via Apple Events,
@@ -76,12 +90,12 @@ final class BrowserDomainService {
     /// "https://jira.acme.atlassian.net" → domain "acme.atlassian.net" (multi-tenant platforms keep the tenant).
     /// Returns nil for non-web pages (new tab, about:blank, file://, favorites://).
     static func site(fromURL string: String) -> BrowserSite? {
-        guard let url = URL(string: string),
+        guard let url = URL(string: string, encodingInvalidCharacters: false),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              var host = url.host?.lowercased() else { return nil }
-        // "example.com." (fully qualified) is the same site as "example.com"
-        while host.hasSuffix(".") { host.removeLast() }
-        guard !host.isEmpty else { return nil }
-        return BrowserSite(host: host, domain: SiteMatcher.registrableDomain(forHost: host))
+              url.user == nil, url.password == nil, let host = url.host?.lowercased(),
+              !host.isEmpty, !host.contains("%") else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard (1...65535).contains(port) else { return nil }
+        return BrowserSite(host: host, domain: SiteMatcher.registrableDomain(forHost: host), scheme: scheme, port: port)
     }
 }

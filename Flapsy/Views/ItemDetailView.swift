@@ -28,13 +28,13 @@ struct ItemDetailView: View {
             }
         }
         EmptyView()
-            .onChange(of: vault.isEditingItem) { editing in
+            .onChange(of: vault.isEditingItem) { _, editing in
                 if !editing {
                     vault.showExpandedNote = false
                     vault.expandedNoteAutoOpened = false
                 }
             }
-            .onChange(of: vault.selectedItemID) { newID in
+            .onChange(of: vault.selectedItemID) { _, newID in
                 vault.showExpandedNote = false
                 vault.expandedNoteAutoOpened = false
                 // Auto-expand if setting is ON and item has notes
@@ -197,11 +197,6 @@ struct ItemDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Are you sure you want to delete \"\(item.name)\"?")
-        }
-        .overlay {
-            if vault.showReauthPrompt {
-                ReauthOverlay()
-            }
         }
     }
 
@@ -613,7 +608,7 @@ struct ItemDetailView: View {
         FormTextField(placeholder: "Name on card\u{2026}", text: $vault.editCardHolder)
         FormLabel("CARD NUMBER")
         FormTextField(placeholder: "0000 0000 0000 0000", text: $vault.editCardNumber)
-            .onChange(of: vault.editCardNumber) { val in
+            .onChange(of: vault.editCardNumber) { _, val in
                 let formatted = VaultViewModel.formatCardNumber(val)
                 if formatted != val { vault.editCardNumber = formatted }
             }
@@ -621,7 +616,7 @@ struct ItemDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 FormLabel("EXPIRY")
                 FormTextField(placeholder: "MM/YY", text: $vault.editExpiry)
-                    .onChange(of: vault.editExpiry) { val in
+                    .onChange(of: vault.editExpiry) { _, val in
                         let formatted = VaultViewModel.formatExpiry(val)
                         if formatted != val { vault.editExpiry = formatted }
                     }
@@ -629,7 +624,7 @@ struct ItemDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 FormLabel("CVV")
                 FormTextField(placeholder: "\u{2022}\u{2022}\u{2022}", text: $vault.editCvv)
-                    .onChange(of: vault.editCvv) { val in
+                    .onChange(of: vault.editCvv) { _, val in
                         let formatted = VaultViewModel.formatCVV(val)
                         if formatted != val { vault.editCvv = formatted }
                     }
@@ -876,7 +871,7 @@ struct ItemDetailView: View {
 
             // Password history
             if let history = item.previousPasswords, !history.isEmpty {
-                PasswordHistorySection(history: history)
+                PasswordHistorySection(itemID: item.id, history: history)
             }
         }
 
@@ -1102,7 +1097,7 @@ struct ReauthOverlay: View {
                     .font(.ui(13, weight: .bold))
                     .foregroundColor(theme.text)
 
-                Text("Enter your master password to edit credentials")
+                Text(vault.pendingApproval?.explanation ?? "Enter your master password.")
                     .font(.ui(10))
                     .foregroundColor(theme.textSecondary)
                     .multilineTextAlignment(.center)
@@ -1115,6 +1110,8 @@ struct ReauthOverlay: View {
                             .padding(10)
                     }
                     SecureField("", text: $vault.reauthPassword)
+                        .accessibilityLabel("Master password")
+                        .onSubmit { vault.confirmReauth() }
                         .textFieldStyle(.plain)
                         .font(.ui(13))
                         .foregroundColor(theme.text)
@@ -1126,6 +1123,19 @@ struct ReauthOverlay: View {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(vault.reauthError.isEmpty ? theme.inputBorder : theme.accentRed, lineWidth: 1)
                 )
+
+                if vault.pendingApproval == .retryKeyStorage {
+                    SecureField("", text: $vault.secretKeyRecoveryInput,
+                                prompt: Text("Emergency Kit Secret Key").foregroundColor(theme.textMuted))
+                        .accessibilityLabel("Emergency Kit Secret Key")
+                        .textFieldStyle(.plain)
+                        .font(.ui(13))
+                        .foregroundColor(theme.text)
+                        .padding(10)
+                        .background(theme.inputBg)
+                        .cornerRadius(8)
+                        .onSubmit { vault.confirmReauth() }
+                }
 
                 if !vault.reauthError.isEmpty {
                     Text(vault.reauthError)
@@ -1190,6 +1200,7 @@ struct ReauthOverlay: View {
 // MARK: - Password History Section
 
 struct PasswordHistorySection: View {
+    let itemID: UUID
     let history: [PasswordHistoryEntry]
     @Environment(\.theme) var theme
     @EnvironmentObject var vault: VaultViewModel
@@ -1214,6 +1225,14 @@ struct PasswordHistorySection: View {
 
             if expanded {
                 VStack(spacing: 4) {
+                    Button("Clear password history…") {
+                        revealedID = nil
+                        vault.requestApproval(.clearHistory(itemID))
+                    }
+                    .buttonStyle(.hand)
+                    .font(.ui(11, weight: .medium))
+                    .foregroundColor(theme.accentRed)
+                    .padding(.bottom, 6)
                     ForEach(history) { entry in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {

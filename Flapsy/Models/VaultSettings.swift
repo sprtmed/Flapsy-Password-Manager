@@ -14,7 +14,7 @@ struct MenuBarIconOption: Identifiable {
     ]
 }
 
-struct VaultSettings: Codable {
+struct VaultSettings: Codable, Equatable {
     var menuBarIcon: String
     var menuBarShowLabel: Bool
     var menuBarLabel: String

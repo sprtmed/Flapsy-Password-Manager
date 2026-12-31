@@ -14,7 +14,7 @@ struct OnboardingView: View {
     }
 
     private var totalSteps: Int {
-        BiometricService.shared.isBiometricAvailable ? 5 : 4
+        vault.canUseTouchID ? 5 : 4
     }
 
     var body: some View {
@@ -30,13 +30,13 @@ struct OnboardingView: View {
                     case 0: welcomeStep
                     case 1: createPasswordStep
                     case 2:
-                        if BiometricService.shared.isBiometricAvailable {
+                        if vault.canUseTouchID {
                             touchIDStep
                         } else {
                             importStep
                         }
                     case 3:
-                        if BiometricService.shared.isBiometricAvailable {
+                        if vault.canUseTouchID {
                             importStep
                         } else {
                             completionStep
@@ -48,7 +48,12 @@ struct OnboardingView: View {
                 .padding(.horizontal, 32)
             }
         }
-        .onChange(of: vault.onboardingPasswordCreated) { created in
+        .onChange(of: settings.showImportSuccess) { _, completed in
+            if completed && vault.isUnlocked {
+                withAnimation(.easeInOut(duration: 0.3)) { step = totalSteps - 1 }
+            }
+        }
+        .onChange(of: vault.onboardingPasswordCreated) { _, created in
             if created {
                 withAnimation(.easeInOut(duration: 0.3)) {
                     step = 2
@@ -175,7 +180,7 @@ struct OnboardingView: View {
                 FormLabel("MASTER PASSWORD")
                 ZStack(alignment: .leading) {
                     if vault.setupPassword.isEmpty {
-                        Text("At least 12 characters")
+                        Text("At least \(PasswordPolicy.minimum) characters")
                             .font(.ui(13))
                             .foregroundColor(theme.textMuted)
                             .padding(10)
@@ -318,7 +323,7 @@ struct OnboardingView: View {
 
     private var canCreate: Bool {
         !vault.setupPassword.isEmpty &&
-        vault.setupPassword.count >= 12 &&
+        vault.setupPassword.count >= PasswordPolicy.minimum &&
         vault.setupPassword == vault.setupConfirm
     }
 
@@ -388,7 +393,7 @@ struct OnboardingView: View {
     // MARK: - Step 3: Import
 
     private var importStep: some View {
-        let completionStepIndex = BiometricService.shared.isBiometricAvailable ? 4 : 3
+        let completionStepIndex = vault.canUseTouchID ? 4 : 3
 
         return VStack(spacing: 24) {
             Spacer().frame(height: 40)
@@ -406,6 +411,7 @@ struct OnboardingView: View {
             }
 
             VStack(spacing: 6) {
+                importFormatRow("Flapsy", detail: "Encrypted .knox backup")
                 importFormatRow("1Password", detail: "CSV export")
                 importFormatRow("Bitwarden", detail: "JSON or CSV")
                 importFormatRow("Chrome", detail: "Passwords CSV")
@@ -434,14 +440,6 @@ struct OnboardingView: View {
 
                 Button(action: {
                     vault.startImport()
-                    // After import completes, advance to completion
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        if !vault.showImportPreview {
-                            withAnimation(.easeInOut(duration: 0.3)) {
-                                step = completionStepIndex
-                            }
-                        }
-                    }
                 }) {
                     HStack(spacing: 6) {
                         Image(systemName: "square.and.arrow.down")

@@ -2,33 +2,20 @@
 
 **A no-nonsense password manager for Mac.**
 
-Flapsy lives in your menu bar. It stores your passwords locally, encrypted with the same cryptography used by intelligence agencies. No cloud. No subscriptions. No bloat. Just your passwords, locked down tight.
+Flapsy stores logins, cards, notes and tasks in a local encrypted vault. Open it from the menu bar or press `Cmd+Shift+P`. It doesn't require a cloud account.
 
-We built Flapsy because we were fed up. Every password manager out there keeps bolting on features nobody asked for — browser extensions that break, cloud sync that leaks, family plans, travel mode, dark web monitoring, "security scores." Meanwhile, the core job — *storing passwords securely* — gets buried under feature creep.
+## 📥 Download and upgrade
 
-Flapsy does one thing and does it well.
+Download a published build from [GitHub Releases](https://github.com/sprtmed/Flapsy-Password-Manager/releases/latest). Open the DMG and drag Flapsy to Applications. This README describes the **2.7.0 source**. Check the release notes for the version you downloaded.
 
----
+**Before upgrading from 2.6.x**, confirm that you can unlock with your master password, save the original Emergency Kit outside Flapsy and keep an independent backup. Old Touch ID shortcuts will no longer unlock the vault. Sign in with the master password once, then set up Touch ID again in Settings if you want it. The upgrade keeps existing passwords and the v2 vault format.
 
-## 📥 Download
+## 🚀 Getting started
 
-Grab the latest release from the [Releases page](https://github.com/sprtmed/Flapsy-Password-Manager/releases/latest). Open the DMG, drag Flapsy to Applications, and launch. Fully notarized — no Gatekeeper warnings.
-
----
-
-## 🚀 Getting Started
-
-1. Launch Flapsy — it appears as a lock icon in your menu bar (top-right of your screen)
-2. Create a strong master password (12+ characters, scored in real-time)
-3. Save your **Emergency Kit** — Flapsy generates a 128-bit secret key displayed as a base32 string. Write it down and store it somewhere safe
-4. Optionally enable Touch ID for quick unlocking
-5. Import existing passwords from 1Password, Bitwarden, Chrome, or CSV — or start adding entries manually
-
-> **Your master password cannot be recovered.** There is no "forgot password" option — this is by design. If you lose both your master password and your secret key, your vault is gone forever.
-
-> **Back up regularly.** Use *Export > Encrypted Backup* to create a `.knox` file. Flapsy will remind you if it's been 30+ days since your last export.
-
----
+1. Open Flapsy and choose a unique master password. New master and encrypted backup passwords require at least 15 characters. Consider six independently random words. Spaces at either end count and must match.
+2. Save your Emergency Kit separately from the vault file. To reopen a v2 vault on another Mac, you need its original **Secret Key and master password**. There is no password reset service.
+3. Optionally enable Touch ID. Keep your master password available for exports, recovery information and security changes.
+4. Add records, import a password manager export or merge a portable Flapsy backup. Make a separate encrypted backup and verify it on a clean profile before relying on it.
 
 ## ✨ Features
 
@@ -36,98 +23,69 @@ Grab the latest release from the [Releases page](https://github.com/sprtmed/Flap
 - **Logins, cards & notes** — Store passwords, credit/debit cards (Visa, Mastercard, Amex, Discover, UnionPay), and secure notes — all encrypted in one vault
 - **TOTP / 2FA** — Add a TOTP secret or `otpauth://` URI to any login and Flapsy generates live 6-digit codes with a countdown timer. No separate authenticator app needed
 - **Fuzzy search** — Search field auto-focuses on open (`Cmd+K` shortcut). Fuzzy matching with score-ranked results and character highlighting
-- **Password generator** — Three modes: random (length 12–50, numbers/symbols toggles), memorable passphrase (EFF wordlist, 2–8 words, custom separator), and PIN (4–12 digits). Real-time strength meter on all modes
+- **Password generator** — Generate a random password, an EFF wordlist passphrase (six whole words by default) or a PIN
 - **Quick copy** — Copy a password straight from the vault list without opening the detail view
-- **Open URL + copy password** — One click to launch the site in your browser and copy the password to your clipboard
+- **Open URL + copy password** — Optional shortcut for a deliberately selected login. Check the destination before pasting
 - **Categories & favorites** — Organize your vault with custom color-coded categories and a favorites filter
 - **Vault health** — Security score with detection of weak, reused, and duplicate passwords. Edit and fix items inline without leaving the health panel
-- **Breach detection** — Checks your passwords against Have I Been Pwned using k-anonymity (only a 5-character SHA-1 prefix leaves your machine — your passwords never do)
+- **Breach detection** — Optional Have I Been Pwned checks report complete, pending, partial or failed coverage
 - **Trash** — Deleted items go to a 30-day trash. Restore mistakes or empty it manually
 - **Markdown notes** — Secure notes render markdown (bold, italic, code, links) with a raw/rich toggle
-- **Touch ID** — Unlock with your fingerprint
-- **Auto-lock** — Locks automatically after inactivity, sleep, or screen lock. Configurable timer (1–30 minutes)
-- **Clipboard auto-clear** — Copied passwords are marked as concealed and automatically cleared after a configurable timer (5–120 seconds)
+- **Touch ID** — Quick unlock on supported Macs with enrolled fingerprints and Secure Enclave
+- **Auto-lock** — Configure 1–30 minutes of inactivity in Flapsy. System sleep and user-switch observers remain active with the idle timer off
+- **Clipboard auto-clear** — Saved and generated passwords and Secret Key copies use the same optional 5–120 second timer
 - **Import** — Bring your passwords from 1Password, Bitwarden, Chrome, or any generic CSV. Flapsy encrypted backups (`.knox`) too
 - **Export** — Encrypted `.knox` backup or plain CSV. Backup reminder if you haven't exported in 30+ days
 - **Dark & light mode** — Follows your preference
 - **Menu bar icon picker** — Choose your preferred icon style from the settings
 - **Window pinning** — Pin the Flapsy popover so it stays open when you click elsewhere
-- **Password history** — Tracks the last 20 passwords for each login item with timestamps, so you can roll back if needed
-- **Edit re-authentication** — Requires master password or Touch ID before editing login credentials, preventing unauthorized changes
-- **Vault overwrite protection** — Automatic backups on every save, Keychain recovery, and "Start Fresh" safety net
-- **Secret Key & Emergency Kit** — A 128-bit secret key is generated alongside your master password. Flapsy displays it as a formatted base32 "Emergency Kit" after vault creation so you can store it safely
-- **Secret Key recovery** — If your Keychain is lost or you move to a new Mac, enter your base32 secret key on the lock screen to regain access
-- **Secure Enclave** — On Apple Silicon, your secret key is wrapped by a hardware-bound key inside the Secure Enclave. Even root cannot extract it. Falls back to Keychain on Intel Macs
-- **Guided onboarding** — A step-by-step first-launch wizard walks you through creating a master password, setting up Touch ID, and importing existing data
-- **Update checker** — Optionally checks GitHub releases on launch and shows a badge when a new version is available
-- **Completely free** — No trials, no tiers, no subscriptions. Ever.
+- **Password history** — Retains up to 20 changes per login. Clear a login's history with master-password confirmation. Older files may still contain previous passwords
+- **Edit authentication** — Optional new master-password or Touch ID check before editing a login with a password
+- **Secret Key** — First shown for up to two minutes during setup or migration. A later reveal requires the master password and expires in 30 seconds. Hiding the window hides the key
+- **Updates** — Optional version check against GitHub Releases. Downloads and installations are manual
 
----
+## 🔒 Security and privacy
 
-## 🔒 Security
+Open **Settings → Security** to see active settings, Secret Key storage and technical details. See [SECURITY.md](SECURITY.md) for private reporting.
 
-This is a password manager, so security isn't a feature — it's the foundation. Here's exactly what Flapsy uses:
+| Area | Behavior in 2.7.0 |
+|---|---|
+| Vault encryption | CryptoKit AES-256-GCM. New writes also have an HMAC-SHA256 over the header and encrypted payload. Legacy GCM-only files remain readable. |
+| Key derivation | Argon2id with 128 MiB of memory, three passes and four lanes. HKDF-SHA256 mixes in a separate random 128-bit Secret Key for v2 vaults. |
+| Secret Key storage | macOS Keychain. New keys use Secure Enclave wrapping on supported Macs. If wrapping fails, saving the new key fails and can be retried. Macs without Secure Enclave can use Keychain alone. Existing Keychain-only records remain available during migration. The app handles the unwrapped secret in memory. |
+| Touch ID | The optional quick-unlock key is encrypted. Access to its Secure Enclave wrapper requires the [current set of enrolled fingerprints](https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/biometrycurrentset). Adding or removing fingers requires re-enrollment. No password-only software fallback for that wrapper. |
+| Session memory | Best-effort memory locking and wiping for the dedicated session key buffer. Swift and system frameworks may hold temporary copies. |
+| Local files | The vault folder is created with mode `0700`. New vault, backup, salt and export files use mode `0600`. On volumes that support [Complete File Protection](https://developer.apple.com/documentation/foundation/fileprotectiontype/complete), Flapsy applies and checks it before writing data. Destination filesystems and sync services can affect access. |
+| Retry delays | Persistent application-level delays start after three failures and grow to 30 seconds. They govern prompts in Flapsy only. |
+| Authorization | Both exports, subsequent Emergency Kit reveals, Touch ID enrollment and selected security changes require the master password. Edit authentication does not gate ordinary reveal or copy. |
+| Locking | Manual lock ends the session and clears app-owned clipboard content. Sleep, display and session notifications act independently of the idle timer. The screen-lock signal is best effort. Hiding the window usually leaves the vault unlocked. |
+| Clipboard | Flapsy marks copies as concealed and clears only its own unchanged pasteboard item. Other apps or Universal Clipboard may already have copied it. |
+| Runtime | Hardened Runtime and release-only debugger checks. App Sandbox is currently off. |
 
-| Layer | Implementation |
-|-------|---------------|
-| **Encryption** | AES-256-GCM (CryptoKit) |
-| **Key derivation** | Argon2id — 128 MB memory, 3 iterations, 4 parallel lanes |
-| **Secret Key** | 128-bit random key stored in macOS Keychain, mixed via HKDF-SHA256 |
-| **Secure Enclave** | On Apple Silicon, the Secret Key is wrapped by a hardware-bound P-256 key in the Secure Enclave. Even root cannot extract it. Falls back to Keychain on Intel |
-| **Key memory** | Pinned to RAM (`mlock`), zeroed on lock (`resetBytes`) |
-| **Anti-debug** | `ptrace(PT_DENY_ATTACH)` + `sysctl` detection in release builds |
-| **File permissions** | `0600` (owner read/write only) on all vault files |
-| **Vault integrity** | HMAC-SHA256 over entire vault file, verified on every unlock |
-| **Salt integrity** | SHA-256 checksum with redundant copy in vault header |
-| **Edit re-auth** | Master password or Touch ID required before editing credentials |
-| **Password history** | Last 20 passwords per item with timestamps, encrypted in vault |
-| **Brute-force protection** | Exponential backoff (2s, 4s, 8s, 16s, 30s cap), persisted across restarts |
-| **Clipboard** | Marked as concealed (`NSPasteboard.ConcealedType`) + auto-clear timer |
-| **Password requirements** | 12-character minimum with real-time strength scoring |
-| **Storage** | Local only — `~/Library/Application Support/Knox/` |
-| **Vault backup** | Rolling backup (`vault.enc.bak`) created automatically on every save |
-| **Network** | Outbound only — a single GitHub API call to check for updates. No telemetry, no analytics, no cloud sync |
-| **Biometrics** | Touch ID via `LAContext` with `.biometryCurrentSet` (invalidates on enrollment change) |
-| **Export protection** | CSV (plaintext) export requires master password re-entry before any data leaves the vault |
-| **Import size limit** | 256 MB cap on imported files to prevent out-of-memory attacks from malicious or corrupt data |
-| **Runtime** | Hardened Runtime enabled |
+### Optional connections and browser access
 
-### 🔑 How your vault is encrypted
+- **Updates** are on by default. Flapsy checks GitHub's latest release at launch. This setting is also stored outside the vault so it works before unlock.
+- **Breach detection** is off by default. When enabled, Flapsy uses the [Pwned Passwords range API](https://haveibeenpwned.com/API/v3#SearchingPwnedPasswordsByRange) over HTTPS. Requests contain five hex digits of a password's SHA-1 hash, with response padding requested. Full passwords and remaining hash digits stay local for this check. The service can see network metadata. Results last for the unlocked session. A failed check does not mean a password is safe.
+- **Search Current Browser Site** is off by default. With macOS automation permission, Flapsy reads the active tab URL in a supported browser. Return-to-copy needs a unique saved HTTPS origin and rechecks the browser before copying. Fuzzy matches and learned aliases are for search. The clipboard cannot limit where you paste.
 
-```
-Master Password + Salt (32 bytes)
-        |
-        v
-    Argon2id (128 MB, 3 iterations, 4 lanes)
-        |
-        v
-  Intermediate Key + Secret Key (128-bit, from Keychain)
-        |
-        v
-    HKDF-SHA256 ("com.knox.vault-key")
-        |
-        v
-    256-bit AES Key
-        |
-        v
-    AES-256-GCM encrypt/decrypt
-```
+**Keep the vault locked while sharing your screen or letting an agent use your computer.** Keep secrets out of prompts and screenshots. Malware, a compromised operating system or another person with an unlocked session can expose secrets.
 
-Your vault file (`vault.enc`) contains a 40-byte header (`FLPV` magic + version + embedded salt) followed by the AES-256-GCM ciphertext and a 32-byte HMAC-SHA256 integrity tag. The HMAC is computed over the entire file (header + ciphertext) using a separate key derived via HKDF from the vault key. On every unlock, Flapsy verifies the HMAC before trusting the data — any tampering or corruption is detected immediately.
+### Backups and recovery
 
-Even if someone steals the file, they need both your master password AND the 128-bit secret key to decrypt it. Brute-forcing that combination is computationally infeasible.
+| File | How it works |
+|---|---|
+| `vault.enc` | Live local vault under `~/Library/Application Support/Knox/`. Preserve your original Emergency Kit and master password. Headerless legacy files also need their original `salt.dat`. |
+| `vault.enc.bak` | Rolling encrypted copy, replaced on later saves. May need an earlier password. For headerless copies retain `vault.enc.bak.salt` as the associated salt. |
+| Portable `.knox` | New v3 backups use their own password with Argon2id and AES-GCM. That password alone opens the file. Use a unique password and keep it outside Flapsy. |
+| CSV | Plaintext transfer of active vault items and notes, including passwords and TOTP secrets. Excludes tasks and does not preserve all metadata. Avoid using it as a backup. |
 
-### ⚠️ What Flapsy can't protect against
+Encrypted export includes active items and notes, tasks, categories and note tags. It omits Trash. **Import merges records** into the current vault. Native records already present by ID keep their local versions. Conflicting category and tag keys are remapped. Device settings, authentication and the destination master password remain local. Use a new empty profile for a clean import.
 
-We believe in transparency. Flapsy cannot defend against:
+Keep independent copies separate from the secrets that unlock them. Exports follow the destination you choose, which may be synced. **Start Fresh** keeps an encrypted copy under a unique `Recovery-` folder before removing the active vault and stored key. That copy still needs the old credentials. Use the Emergency Kit for recovery first. Deleting the vault in Settings leaves earlier recovery folders, separate exports and system backups in place.
 
-- Malware running as your user (this applies to every password manager)
-- A compromised operating system or kernel
-- Someone with physical access to your unlocked Mac
+If recovery succeeds but the Secret Key could not be saved to this Mac, keep the Emergency Kit available. Use the retry option in Settings with the original key and master password. Verify that you can lock and reopen the vault before putting the kit away.
 
-These are OS-level threats, not application-level ones.
-
----
+For CSV transfer, use the unmodified file. New Flapsy CSVs mark their format and prefix formula-like fields with an apostrophe. Flapsy removes the added prefix when it reads that format. Older files may have ambiguous apostrophes. Spreadsheet software can change data or interpret formulas. Treat CSV files as sensitive plaintext.
 
 ## 💻 Requirements
 
@@ -136,21 +94,15 @@ These are OS-level threats, not application-level ones.
 
 ### 🛠️ Building from source
 
-- Xcode 15+
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
+Use Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). Follow the [license](LICENSE). For a local check, run the tests without launching the app.
 
 ```bash
-git clone https://github.com/sprtmed/Flapsy-Password-Manager.git
-cd Flapsy-Password-Manager
-
 xcodegen generate
-open Flapsy.xcodeproj
-# Press Cmd+R in Xcode
+xcodebuild test -project Flapsy.xcodeproj -scheme FlapsyTests \
+  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
 ```
 
-After building, Flapsy appears in your menu bar — look for the lock icon in the top-right of your screen.
-
----
+Tests use synthetic data, temporary storage and an isolated pasteboard. Use a separate macOS test account for interactive builds. A normal app launch uses the same vault path as an installed copy. See the [release checklist](RELEASING.md).
 
 ## 📁 Project Structure
 
@@ -158,13 +110,14 @@ After building, Flapsy appears in your menu bar — look for the lock icon in th
 Flapsy-Password-Manager/
 ├── Flapsy/                     # Main app source
 │   ├── FlapsyApp.swift         # @main entry point
-│   ├── AppDelegate.swift       # NSStatusItem + NSPopover + hotkey
+│   ├── AppDelegate.swift       # NSStatusItem + NSWindow + hotkey
 │   ├── Models/                 # VaultItem, VaultCategory, VaultData
 │   ├── ViewModels/             # VaultViewModel, GeneratorViewModel, SettingsViewModel
 │   ├── Views/                  # SwiftUI views (lock screen, vault list, settings, etc.)
 │   ├── Services/               # Encryption, storage, clipboard, biometrics, import/export
 │   ├── Crypto/Argon2/          # Vendored Argon2id C reference implementation
 │   └── Theme/                  # Dark & light theme definitions
+├── Tests/                      # Hostless XCTest suite and synthetic legacy fixtures
 ├── project.yml                 # XcodeGen project definition
 ├── dist-entitlements.plist     # Distribution entitlements (notarized builds)
 └── LICENSE
@@ -180,19 +133,16 @@ For the security-curious:
 Offset  Size    Content
 0       4       Magic bytes: "FLPV"
 4       4       Version: UInt32 big-endian (2 = Argon2id)
-8       32      Salt (redundant backup copy)
+8       32      Salt (authoritative for FLPV files)
 40      ...     AES-256-GCM ciphertext (nonce + encrypted JSON + auth tag)
 EOF-32   32     HMAC-SHA256 integrity tag over bytes [0..EOF-32]
 ```
 
-Salt is stored separately in `salt.dat` (32 bytes + SHA-256 checksum = 64 bytes) with a fallback to the embedded copy in the vault header. The HMAC tag uses a separate key derived via `HKDF-SHA256(vaultKey, info: "com.knox.vault-hmac")`.
-
----
+New writes use the embedded salt. After authentication or commit, Flapsy repairs the `salt.dat` mirror if needed. Its SHA-256 checksum detects corruption. Headerless v1 vaults still use the separate salt. HMAC keys are derived separately using HKDF-SHA256 with the label `com.knox.vault-hmac`.
 
 ## 🆘 Support
 
-- Report bugs: [GitHub Issues](https://github.com/sprtmed/Flapsy-Password-Manager/issues)
-- Request features: [GitHub Issues](https://github.com/sprtmed/Flapsy-Password-Manager/issues)
+Use [private security reporting](SECURITY.md) for security issues. For other bugs and feature requests, use [GitHub Issues](https://github.com/sprtmed/Flapsy-Password-Manager/issues). Keep passwords, Secret Keys, vault files, backup files and identifying screenshots out of reports.
 
 ---
 

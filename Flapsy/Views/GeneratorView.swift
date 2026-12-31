@@ -29,7 +29,7 @@ struct GeneratorView: View {
                         onChange: { val in
                             if let type = GeneratorType(rawValue: val) {
                                 generator.generatorType = type
-                                generator.generatedPassword = ""
+                                generator.clear()
                             }
                         },
                         width: 190
@@ -50,6 +50,7 @@ struct GeneratorView: View {
             }
             .padding(16)
         }
+        .onDisappear { generator.clear() }
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
@@ -71,7 +72,7 @@ struct GeneratorView: View {
             Spacer()
 
             Button(action: { generator.generate() }) {
-                Text("Autofill")
+                Text("Generate")
                     .font(.ui(12, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 16)
@@ -100,11 +101,12 @@ struct GeneratorView: View {
                     .foregroundColor(theme.textFaint)
                     .opacity(0.6)
             } else if generator.generatedPassword.isEmpty {
-                Text("Click \u{21BB} or Autofill")
+                Text("Click \u{21BB} or Generate")
                     .font(.ui(14))
                     .foregroundColor(theme.textGhost)
             } else {
                 Text(generator.generatedPassword)
+                    .privacySensitive()
                     .font(.mono(14))
                     .foregroundColor(theme.text)
                     .lineLimit(nil)
@@ -115,7 +117,7 @@ struct GeneratorView: View {
                 IconButton(
                     icon: generator.copied ? "checkmark" : "doc.on.doc",
                     isActive: generator.copied,
-                    action: { generator.copyGenerated() }
+                    action: { generator.copyGenerated(using: vault) }
                 )
             }
         }

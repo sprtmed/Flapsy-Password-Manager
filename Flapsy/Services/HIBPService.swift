@@ -1,119 +1,107 @@
 import Foundation
 import CryptoKit
-import os.log
 
-private let logger = Logger(subsystem: "com.knox.app", category: "HIBP")
+enum BreachStatus: Equatable {
+    case disabled, pending, checking, empty
+    case complete(Int)
+    case partial(checked: Int, total: Int)
+    case failed(Int)
 
-/// Checks passwords against Have I Been Pwned using k-Anonymity.
-///
-/// Security guarantees:
-/// - Only the first 5 characters of the SHA-1 hash are sent over the network
-/// - Full passwords and full hashes NEVER leave the device
-/// - All requests use HTTPS (TLS 1.2+)
-/// - No API key or account required
-/// - Results are NOT cached to disk — checked fresh each session
-/// - All comparison is done locally after downloading the prefix range
-enum HIBPService {
-
-    /// Result of checking a single password
-    struct BreachResult {
-        let itemID: UUID
-        /// How many times this password appeared in known breaches
-        let occurrences: Int
+    var message: String {
+        switch self {
+        case .disabled: return "Breach detection is off."
+        case .pending: return "Passwords changed. Run a new breach check."
+        case .checking: return "Checking passwords…"
+        case .empty: return "No login passwords to check."
+        case .complete(let total): return "Breach check complete · \(total) of \(total) checked"
+        case .partial(let checked, let total): return "Incomplete · \(checked) of \(total) checked. Previous warnings retained."
+        case .failed(let total): return "Check failed · 0 of \(total) checked. Previous warnings retained."
+        }
     }
 
-    /// Check a single password against HIBP.
-    /// Returns the number of times it appeared in breaches, or nil on network error.
-    static func checkPassword(_ password: String) async -> Int? {
-        // SHA-1 hash the password locally
-        let data = Data(password.utf8)
-        let digest = Insecure.SHA1.hash(data: data)
-        let hash = digest.map { String(format: "%02X", $0) }.joined()
+    var complete: Bool {
+        if case .complete = self { return true }
+        return false
+    }
+}
 
-        let prefix = String(hash.prefix(5))
-        let suffix = String(hash.dropFirst(5))
+enum HIBPService {
+    typealias Transport = (URLRequest) async throws -> (Data, URLResponse)
 
-        // Request range from HIBP API (only sends 5-char prefix)
-        guard let url = URL(string: "https://api.pwnedpasswords.com/range/\(prefix)") else {
-            return nil
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
         }
+    }
 
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        try await session.data(for: request)
+    }
+
+    /// nil means unknown. Only a well-formed range response can count as checked.
+    static func checkPassword(_ password: String, transport: Transport = send) async -> Int? {
+        guard !password.isEmpty, !Task.isCancelled else { return nil }
+        // SHA-1 is the HIBP range protocol. Only its first five hex digits leave the device.
+        let hash = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
+        let suffix = hash.dropFirst(5)
+        guard let url = URL(string: "https://api.pwnedpasswords.com/range/\(hash.prefix(5))") else { return nil }
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
         request.setValue("Flapsy-Password-Manager", forHTTPHeaderField: "User-Agent")
-        // Add padding to prevent response length analysis
         request.setValue("true", forHTTPHeaderField: "Add-Padding")
         request.timeoutInterval = 10
-
         do {
-            let (responseData, response) = try await URLSession.shared.data(for: request)
-
-            guard let httpResponse = response as? HTTPURLResponse,
-                  httpResponse.statusCode == 200 else {
-                logger.warning("HIBP API returned non-200 status")
-                return nil
+            let (data, response) = try await transport(request)
+            guard !Task.isCancelled, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  http.url == url, let body = String(data: data, encoding: .utf8) else { return nil }
+            let lines = body.split(whereSeparator: \.isNewline)
+            // We always request padding. A short HTTP 200 response may end
+            // on a valid line boundary but still omit the matching suffix.
+            // HIBP documents a minimum of 800 rows for padded ranges. Do
+            // not cap the number of rows as the underlying corpus grows.
+            guard lines.count >= 800 else { return nil }
+            var matches = 0
+            for line in lines {
+                let parts = line.split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[0].utf8.count == 35,
+                      parts[0].allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                      parts[1].utf8.allSatisfy({ (48...57).contains($0) }),
+                      let count = Int(parts[1]), count >= 0 else { return nil }
+                if parts[0].uppercased() == suffix { matches = max(matches, count) }
             }
-
-            guard let body = String(data: responseData, encoding: .utf8) else {
-                return nil
-            }
-
-            // Parse response: each line is "SUFFIX:COUNT"
-            // Compare locally to find our password's suffix
-            for line in body.components(separatedBy: "\r\n") {
-                let parts = line.split(separator: ":")
-                guard parts.count == 2 else { continue }
-                let responseSuffix = String(parts[0]).trimmingCharacters(in: .whitespaces)
-                // Skip padded entries (they have count 0)
-                guard let count = Int(parts[1].trimmingCharacters(in: .whitespaces)),
-                      count > 0 else { continue }
-
-                if responseSuffix.uppercased() == suffix {
-                    return count
-                }
-            }
-
-            // Not found in any breach
-            return 0
+            return matches
         } catch {
-            logger.warning("HIBP check failed: \(error.localizedDescription, privacy: .public)")
+            // URL errors can contain the prefix. Never log the request or the exception.
             return nil
         }
     }
 
-    /// Check all login passwords in the vault concurrently.
-    /// Returns results only for compromised passwords (occurrences > 0).
-    /// Passwords are checked with limited concurrency to be respectful to the API.
-    static func checkVault(items: [(id: UUID, password: String)]) async -> [BreachResult] {
-        var results: [BreachResult] = []
-
-        // Use TaskGroup with limited concurrency (max 3 concurrent requests)
-        await withTaskGroup(of: BreachResult?.self) { group in
-            var active = 0
-            var index = 0
-
+    /// Successful queries, including zeros, keyed by login. Missing IDs are unknown.
+    static func checkVault(items: [(id: UUID, password: String)], transport: @escaping Transport) async -> [UUID: Int] {
+        await withTaskGroup(of: (UUID, Int?).self) { group in
+            var counts: [UUID: Int] = [:]
+            var pending = 0
             for item in items {
-                if active >= 3 {
-                    if let result = await group.next() {
-                        if let r = result { results.append(r) }
-                        active -= 1
-                    }
+                if pending >= 3, let (id, count) = await group.next() {
+                    counts[id] = count
+                    pending -= 1
                 }
-
-                group.addTask {
-                    guard let count = await checkPassword(item.password),
-                          count > 0 else { return nil }
-                    return BreachResult(itemID: item.id, occurrences: count)
-                }
-                active += 1
-                index += 1
+                guard !Task.isCancelled else { break }
+                group.addTask { (item.id, await checkPassword(item.password, transport: transport)) }
+                pending += 1
             }
-
-            for await result in group {
-                if let r = result { results.append(r) }
-            }
+            for await (id, count) in group { counts[id] = count }
+            return counts
         }
-
-        return results
     }
 }

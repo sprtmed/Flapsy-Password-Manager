@@ -40,7 +40,7 @@ final class GeneratorViewModel: ObservableObject {
     @Published var includeSymbols: Bool = true
 
     // Memorable Password settings
-    @Published var wordCount: Double = 4
+    @Published var wordCount: Double = 6
     @Published var separator: SeparatorType = .hyphens
     @Published var capitalize: Bool = false
     @Published var fullWords: Bool = true
@@ -48,8 +48,7 @@ final class GeneratorViewModel: ObservableObject {
     // PIN settings
     @Published var pinLength: Double = 6
 
-    // History
-    @Published var history: [String] = []
+    private var generationID: UUID?
 
     var strength: Int {
         PasswordStrength.calculate(generatedPassword)
@@ -57,11 +56,21 @@ final class GeneratorViewModel: ObservableObject {
 
     private static let wordList = EFFWordList.words
 
+    func clear() {
+        generationID = nil
+        isGenerating = false
+        generatedPassword = ""
+        copied = false
+    }
+
     func generate() {
+        let request = UUID()
+        generationID = request
         isGenerating = true
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self = self else { return }
+            guard let self, self.generationID == request else { return }
+            self.generationID = nil
 
             let password: String
             switch self.generatorType {
@@ -75,13 +84,6 @@ final class GeneratorViewModel: ObservableObject {
 
             self.generatedPassword = password
             self.isGenerating = false
-
-            if !password.isEmpty {
-                self.history.insert(password, at: 0)
-                if self.history.count > 48 {
-                    self.history.removeLast()
-                }
-            }
         }
     }
 
@@ -176,9 +178,9 @@ final class GeneratorViewModel: ObservableObject {
         }
     }
 
-    func copyGenerated() {
-        guard !generatedPassword.isEmpty else { return }
-        ClipboardService.shared.copy(generatedPassword)
+    func copyGenerated(using vault: VaultViewModel) {
+        guard vault.isUnlocked, !isGenerating, !generatedPassword.isEmpty else { return }
+        vault.copyToClipboard(generatedPassword, fieldName: "generated")
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.copied = false

@@ -51,7 +51,7 @@ struct SetupView: View {
                         FormLabel("MASTER PASSWORD")
                         ZStack(alignment: .leading) {
                             if vault.setupPassword.isEmpty {
-                                Text("At least 12 characters")
+                                Text("At least \(PasswordPolicy.minimum) characters")
                                     .font(.ui(13))
                                     .foregroundColor(theme.textMuted)
                                     .padding(10)
@@ -210,8 +210,7 @@ struct SetupView: View {
 
     private var canCreate: Bool {
         !vault.setupPassword.isEmpty &&
-        vault.setupPassword.count >= 12 &&
-        vault.setupPasswordStrength >= PasswordStrength.minimumRequired &&
+        vault.setupPassword.count >= PasswordPolicy.minimum &&
         vault.setupPassword == vault.setupConfirm
     }
 }

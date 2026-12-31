@@ -37,14 +37,14 @@ struct VaultListView: View {
             }
         }
         .onDisappear { removeKeyMonitor() }
-        .onChange(of: vault.isSearchFocused) { focused in
+        .onChange(of: vault.isSearchFocused) { _, focused in
             if focused {
                 isSearchFieldFocused = true
                 vault.isSearchFocused = false
             }
         }
-        .onChange(of: vault.searchText) { _ in movedSelectionWithArrows = false }
-        .onChange(of: vault.browserSite) { _ in movedSelectionWithArrows = false }
+        .onChange(of: vault.searchText) { _, _ in movedSelectionWithArrows = false }
+        .onChange(of: vault.browserSite) { _, _ in movedSelectionWithArrows = false }
     }
 
     // MARK: - Keyboard Navigation
@@ -52,7 +52,7 @@ struct VaultListView: View {
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // Only handle when vault list is the active panel
-            guard vault.currentPanel == .list else { return event }
+            guard vault.isUnlocked, !vault.isModalOverlayShown, vault.currentPanel == .list else { return event }
 
             switch Int(event.keyCode) {
             case 125: // Down arrow
@@ -68,7 +68,7 @@ struct VaultListView: View {
                 if vault.selectedItemID == nil, !movedSelectionWithArrows,
                    let ready = vault.readySiteMatch {
                     // One login for the browser site: Return copies its password
-                    vault.copyPassword(of: ready, fieldName: "qa-pass-\(ready.id)")
+                    vault.copyReadyPassword(ready.id) { !movedSelectionWithArrows }
                 } else if vault.selectedItemID != nil {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         vault.selectedItemID = nil
@@ -288,6 +288,16 @@ struct VaultListView: View {
         let searchTasks = vault.vaultSearchTasks
         return ScrollView {
             LazyVStack(spacing: 0) {
+                if readyID != nil, let site = vault.browserSite {
+                    Text(site.origin)
+                        .font(.mono(11, weight: .semibold))
+                        .foregroundColor(theme.accentBlueLt)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                }
                 ForEach(items) { item in
                     VaultItemRow(item: item, searchQuery: vault.searchText, isReady: item.id == readyID)
                 }

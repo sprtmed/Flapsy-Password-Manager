@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     /// Browser site fetched while the vault was locked; applied to search after unlock.
     private var pendingBrowserSite: BrowserSite?
+    private var browserRequest = UUID()
 
     // Shared state injected into SwiftUI
     let vaultViewModel = VaultViewModel()
@@ -61,72 +62,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateMenuBarIcon()
         }
 
-        // Start/stop auto-lock when vault lock state changes
+        autoLockService.observeSystem { [weak self] in
+            guard let self else { return }
+            self.pendingBrowserSite = nil
+            self.browserRequest = UUID()
+            self.vaultViewModel.lock()
+        }
+
+        Publishers.CombineLatest3(vaultViewModel.$isUnlocked, settingsViewModel.$autoLockEnabled,
+                                  settingsViewModel.$autoLockMinutes)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] unlocked, enabled, minutes in
+                guard let self else { return }
+                self.autoLockService.setIdleTimeout(minutes: unlocked && enabled ? Int(minutes) : nil,
+                                                    window: self.window)
+            }
+            .store(in: &cancellables)
+
         vaultViewModel.$isUnlocked
             .receive(on: RunLoop.main)
-            .sink { [weak self] isUnlocked in
-                guard let self = self else { return }
-                if isUnlocked {
-                    self.startAutoLockIfEnabled()
-                    if let site = self.pendingBrowserSite {
-                        self.pendingBrowserSite = nil
-                        // Let the list panel appear and focus its search field first
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                            guard let self = self, self.window.isVisible else { return }
-                            self.applySearchSite(site)
-                        }
-                    }
-                } else {
-                    self.autoLockService.stop()
-                }
+            .sink { [weak self] unlocked in
+                guard let self, unlocked, let site = self.pendingBrowserSite else { return }
+                self.pendingBrowserSite = nil
+                guard self.window.isVisible, self.settingsViewModel.fillSearchFromBrowser,
+                      self.vaultViewModel.isUnlocked else { return }
+                self.applySearchSite(site)
             }
             .store(in: &cancellables)
-
-        // Update auto-lock timeout when settings change
-        settingsViewModel.$autoLockMinutes
-            .receive(on: RunLoop.main)
-            .sink { [weak self] minutes in
-                self?.autoLockService.updateTimeout(minutes: Int(minutes))
-            }
-            .store(in: &cancellables)
-
-        settingsViewModel.$autoLockEnabled
-            .receive(on: RunLoop.main)
-            .sink { [weak self] enabled in
-                guard let self = self else { return }
-                if enabled && self.vaultViewModel.isUnlocked {
-                    self.startAutoLockIfEnabled()
-                } else if !enabled {
-                    self.autoLockService.stop()
-                }
-            }
-            .store(in: &cancellables)
-
-        // Persist vault when settings change (theme, menu bar icon, etc.)
-        Publishers.MergeMany(
-            settingsViewModel.$theme.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$menuBarIcon.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$autoLockEnabled.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$clipboardClearEnabled.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$biometricEnabled.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$checkForUpdates.map { _ in () }.eraseToAnyPublisher(),
-            settingsViewModel.$keepWindowOpen.map { _ in () }.eraseToAnyPublisher()
-        )
-        .dropFirst()
-        .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
-        .sink { [weak self] _ in
-            self?.vaultViewModel.persistVault()
-        }
-        .store(in: &cancellables)
-    }
-
-    private func startAutoLockIfEnabled() {
-        guard settingsViewModel.autoLockEnabled else { return }
-        autoLockService.start(
-            lockAfterMinutes: Int(settingsViewModel.autoLockMinutes)
-        ) { [weak self] in
-            self?.vaultViewModel.lock()
-        }
     }
 
     // MARK: - Status Item
@@ -206,15 +168,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.standardWindowButton(.zoomButton)?.isHidden = true
     }
 
+    private func hideWindow() {
+        browserRequest = UUID()
+        pendingBrowserSite = nil
+        vaultViewModel.clearBrowserContext()
+        vaultViewModel.hideRecoveryInformation()
+        window.orderOut(nil)
+    }
+
+    func applicationDidHide(_ notification: Notification) {
+        vaultViewModel.hideRecoveryInformation()
+    }
+
     @objc func toggleWindow() {
         if window.isVisible {
-            window.orderOut(nil)
+            hideWindow()
         } else {
             // Capture the app the user came from before we activate ourselves
             let sourceApp = NSWorkspace.shared.frontmostApplication
 
             // Forget the previous site; it's re-detected below if the setting is on
-            vaultViewModel.browserSite = nil
+            vaultViewModel.clearBrowserContext()
             pendingBrowserSite = nil
 
             // Reset runtime pin state to the persisted default each time window opens
@@ -246,8 +220,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard BrowserDomainService.shared.isSupportedBrowser(app) else { return }
 
         let searchAtRequest = vaultViewModel.searchText
+        let request = UUID()
+        browserRequest = request
+        vaultViewModel.refreshBrowserSite = { [weak self] callback in
+            guard let self, self.browserRequest == request, self.window.isKeyWindow,
+                  app?.isTerminated == false else { callback(nil); return }
+            BrowserDomainService.shared.fetchSite(from: app) { [weak self] current in
+                guard let self, self.browserRequest == request, self.window.isKeyWindow,
+                      app?.isTerminated == false else { callback(nil); return }
+                callback(current)
+            }
+        }
         BrowserDomainService.shared.fetchSite(from: app) { [weak self] site in
-            guard let self = self, let site = site, self.window.isVisible else { return }
+            guard let self, let site, self.browserRequest == request, self.window.isVisible,
+                  self.settingsViewModel.fillSearchFromBrowser, self.vaultViewModel.refreshBrowserSite != nil else { return }
             if self.vaultViewModel.isUnlocked {
                 // Remember the site even if the user already typed, but don't overwrite their text
                 self.vaultViewModel.browserSite = site
@@ -320,7 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if buttonRect.contains(NSEvent.mouseLocation) { return }
             }
 
-            self.window.orderOut(nil)
+            self.hideWindow()
         }
     }
 
@@ -344,7 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return event
         }
         guard vault.isUnlocked else {
-            window.orderOut(nil)
+            hideWindow()
             return nil
         }
 
@@ -373,7 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if withAnimation(.easeInOut(duration: 0.15), { vault.goBack() }) { return nil }
 
-        window.orderOut(nil)
+        hideWindow()
         return nil
     }
 
@@ -404,11 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Cleanup
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Save vault before quitting
-        vaultViewModel.persistVault()
-
-        // Wipe key from memory
-        EncryptionService.shared.wipeKey()
+        // Flush and clear the session, including any clipboard entry we still own.
+        vaultViewModel.lock()
 
         // Clean up monitors
         autoLockService.stop()

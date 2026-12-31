@@ -398,7 +398,7 @@ private struct TaskRow: View {
                 .foregroundColor(theme.text)
                 .focused($editFocused)
                 .onSubmit { commitEdit() }
-                .onChange(of: editFocused) { focused in if !focused { commitEdit() } }
+                .onChange(of: editFocused) { _, focused in if !focused { commitEdit() } }
         } else {
             Text(task.text)
                 .font(.ui(13.5, weight: expanded ? .regular : .medium))
