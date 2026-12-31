@@ -176,7 +176,8 @@ extension VaultViewModel {
                         self.quickUnlock.disable()
                     }
                     if !self.quickUnlock.retireLegacyItem() {
-                        warning += (warning.isEmpty ? "" : " ") + "A previous quick-unlock key could not be removed. Check Keychain access."
+                        warning += (warning.isEmpty ? "" : " ") + (self.quickUnlock.lastIssue?.message
+                            ?? "Couldn’t retire the old shortcut. Check your login keychain and retry Touch ID.")
                     }
                     self.enterVault(vault)
                     if !warning.isEmpty { self.securityNotice = warning }
@@ -262,11 +263,17 @@ extension VaultViewModel {
         }
     }
 
-    func enableBiometric() { requestApproval(.enroll) }
+    func enableBiometric() {
+        guard !isEnrollingTouchID else { return }
+        requestApproval(.enroll)
+    }
 
     func disableBiometric() {
         guard isUnlocked else { return }
-        if !quickUnlock.disable() { securityNotice = "Could not remove the Touch ID item from Keychain." }
+        isEnrollingTouchID = false
+        if !quickUnlock.disable() {
+            securityNotice = quickUnlock.lastIssue?.message ?? "Could not remove the Touch ID item from Keychain."
+        }
         settingsViewModel?.biometricEnabled = false
         persistVault()
     }
@@ -302,7 +309,7 @@ extension VaultViewModel {
     }
 
     func requestApproval(_ action: VaultApproval) {
-        guard isUnlocked, !isChangingPassword, !isExporting, !isReauthenticating else { return }
+        guard isUnlocked, !isChangingPassword, !isExporting, !isReauthenticating, !isEnrollingTouchID else { return }
         pendingApproval = action
         reauthError = ""
         reauthPassword = ""
@@ -383,11 +390,25 @@ extension VaultViewModel {
                 self.presentSecret(secret, initial: false)
             case .enroll:
                 let session = self.sessionID
+                self.isEnrollingTouchID = true
                 self.quickUnlock.enroll(credentials.passwordKey) { [weak self] saved in
-                    guard let self, self.isUnlocked, self.sessionID == session else { return }
-                    self.settingsViewModel?.biometricEnabled = saved
-                    self.securityNotice = saved ? "" : "Touch ID setup did not finish. Use your master password."
-                    self.persistVault()
+                    guard let self, self.isUnlocked, self.sessionID == session, self.isEnrollingTouchID else { return }
+                    self.isEnrollingTouchID = false
+                    guard saved else {
+                        self.securityNotice = self.quickUnlock.lastIssue?.message
+                            ?? "Touch ID setup did not finish. Use your master password."
+                        return
+                    }
+                    self.settingsViewModel?.biometricEnabled = true
+                    guard self.persistVault() else {
+                        self.settingsViewModel?.biometricEnabled = false
+                        let removed = self.quickUnlock.disable()
+                        self.securityNotice = removed
+                            ? "Couldn’t save the Touch ID setting. Check disk space and try again."
+                            : "Couldn’t save the Touch ID setting or remove the shortcut. Check your login keychain."
+                        return
+                    }
+                    self.securityNotice = ""
                 }
             case .disableEditCheck: self.settingsViewModel?.requireAuthToEdit = false
             case .disableAutoLock: self.settingsViewModel?.autoLockEnabled = false
@@ -470,7 +491,7 @@ extension VaultViewModel {
     var changeNewPasswordStrength: Int { PasswordStrength.calculate(changeNewPassword) }
 
     func changePassword() {
-        guard isUnlocked, !isChangingPassword, !isExporting, !showReauthPrompt else { return }
+        guard isUnlocked, !isChangingPassword, !isExporting, !showReauthPrompt, !isEnrollingTouchID else { return }
         let old = changeOldPassword
         let new = changeNewPassword
         let confirm = changeConfirmPassword

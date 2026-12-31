@@ -25,6 +25,7 @@ final class TestSecretStore: SecretKeyStoring {
 
 final class TestQuickUnlock: QuickUnlocking {
     var available = true
+    var lastIssue: QuickUnlockIssue?
     var key: SymmetricKey?
     var isEnabled: Bool { key != nil }
     var approve = true

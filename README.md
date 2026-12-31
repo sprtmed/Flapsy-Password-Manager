@@ -6,9 +6,11 @@ Flapsy stores logins, cards, notes and tasks in a local encrypted vault. Open it
 
 ## 📥 Download and upgrade
 
-Download a published build from [GitHub Releases](https://github.com/sprtmed/Flapsy-Password-Manager/releases/latest). Open the DMG and drag Flapsy to Applications. This README describes the **2.7.0 source**. Check the release notes for the version you downloaded.
+Download a published build from [GitHub Releases](https://github.com/sprtmed/Flapsy-Password-Manager/releases/latest). Quit Flapsy, open the DMG and drag Flapsy to Applications. This README describes the **2.7.1 source**. Check the release notes for the version you downloaded.
 
 **Before upgrading from 2.6.x**, confirm that you can unlock with your master password, save the original Emergency Kit outside Flapsy and keep an independent backup. Old Touch ID shortcuts will no longer unlock the vault. Sign in with the master password once, then set up Touch ID again in Settings if you want it. The upgrade keeps existing passwords and the v2 vault format.
+
+**If Touch ID setup failed in 2.7.0**, unlock with your master password and retry **Settings → Security & Privacy → Touch ID** in 2.7.1. Flapsy checks the local Keychain for an older shortcut without reading its contents. It skips missing records and verifies removal of an existing shortcut before enrolling a new one. If macOS still blocks cleanup, use your master password and report the displayed error code privately. Do not delete Keychain items or reset the vault to fix this.
 
 ## 🚀 Getting started
 
@@ -42,13 +44,13 @@ Download a published build from [GitHub Releases](https://github.com/sprtmed/Fla
 - **Password history** — Retains up to 20 changes per login. Clear a login's history with master-password confirmation. Older files may still contain previous passwords
 - **Edit authentication** — Optional new master-password or Touch ID check before editing a login with a password
 - **Secret Key** — First shown for up to two minutes during setup or migration. A later reveal requires the master password and expires in 30 seconds. Hiding the window hides the key
-- **Updates** — Optional version check against GitHub Releases. Downloads and installations are manual
+- **Updates** — Automatic and on-demand version checks against GitHub Releases. Downloads and installations are manual
 
 ## 🔒 Security and privacy
 
 Open **Settings → Security** to see active settings, Secret Key storage and technical details. See [SECURITY.md](SECURITY.md) for private reporting.
 
-| Area | Behavior in 2.7.0 |
+| Area | Behavior in 2.7.1 |
 |---|---|
 | Vault encryption | CryptoKit AES-256-GCM. New writes also have an HMAC-SHA256 over the header and encrypted payload. Legacy GCM-only files remain readable. |
 | Key derivation | Argon2id with 128 MiB of memory, three passes and four lanes. HKDF-SHA256 mixes in a separate random 128-bit Secret Key for v2 vaults. |
@@ -64,7 +66,8 @@ Open **Settings → Security** to see active settings, Secret Key storage and te
 
 ### Optional connections and browser access
 
-- **Updates** are on by default. Flapsy checks GitHub's latest release at launch. This setting is also stored outside the vault so it works before unlock.
+- **Automatic Update Checks** are on by default. Flapsy checks GitHub’s latest stable release at launch and every six hours while running. Opening the window or waking the Mac also checks if at least 15 minutes have passed since the last attempt. A failed check retries after 15 minutes or waits for GitHub’s rate limit to reset. The preference is mirrored outside the vault so it works before unlock.
+- **Settings → General → Check for Updates Now** makes a one-time request even with automatic checks off. It leaves the switch unchanged. GitHub receives the release request and normal connection information, including your IP address. Flapsy sends no vault data or installed version. Downloads open on GitHub and installation is up to you.
 - **Breach detection** is off by default. When enabled, Flapsy uses the [Pwned Passwords range API](https://haveibeenpwned.com/API/v3#SearchingPwnedPasswordsByRange) over HTTPS. Requests contain five hex digits of a password's SHA-1 hash, with response padding requested. Full passwords and remaining hash digits stay local for this check. The service can see network metadata. Results last for the unlocked session. A failed check does not mean a password is safe.
 - **Search Current Browser Site** is off by default. With macOS automation permission, Flapsy reads the active tab URL in a supported browser. Return-to-copy needs a unique saved HTTPS origin and rechecks the browser before copying. Fuzzy matches and learned aliases are for search. The clipboard cannot limit where you paste.
 

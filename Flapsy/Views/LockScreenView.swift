@@ -268,9 +268,7 @@ struct LockScreenView: View {
                         // Version info
                         if updateCheck.updateAvailable, let version = updateCheck.latestVersion {
                             Button(action: {
-                                if let url = URL(string: "https://github.com/sprtmed/Flapsy-Password-Manager/releases/latest") {
-                                    NSWorkspace.shared.open(url)
-                                }
+                                NSWorkspace.shared.open(UpdateCheckService.downloadURL)
                             }) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.down.circle")

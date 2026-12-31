@@ -6,6 +6,7 @@ import LocalAuthentication
 protocol QuickUnlocking: AnyObject {
     var available: Bool { get }
     var isEnabled: Bool { get }
+    var lastIssue: QuickUnlockIssue? { get }
     func enroll(_ key: SymmetricKey, completion: @escaping (Bool) -> Void)
     func unlock(completion: @escaping (SymmetricKey?) -> Void)
     func cancel()
@@ -18,14 +19,15 @@ protocol QuickUnlocking: AnyObject {
 /// No software or unprotected derived-key fallback is permitted.
 final class KeychainService: QuickUnlocking {
     static let shared = KeychainService()
-    private let service: String
+    private let store: QuickUnlockStore
     private let preferences: UserDefaults
-    private let account = "vault-quick-unlock-se-v1"
-    private let legacyAccount = "vault-derived-key"
     private let enabledKey = "com.knox.biometricSEEnabled"
     private var context: LAContext?
-    init(service: String = "com.knox.app", preferences: UserDefaults = .standard) {
-        self.service = service
+    private(set) var lastIssue: QuickUnlockIssue?
+
+    init(service: String = "com.knox.app", preferences: UserDefaults = .standard,
+         operations: QuickUnlockStore.Operations = .system) {
+        store = QuickUnlockStore(service: service, operations: operations)
         self.preferences = preferences
     }
 
@@ -73,51 +75,32 @@ final class KeychainService: QuickUnlocking {
         }
     }
 
-    // Omitting kSecAttrSynchronizable selects non-synchronizing items and
-    // preserves the existing macOS Keychain implementation across upgrades.
-    private func query(_ name: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: name]
-    }
-
     private func envelope() -> Envelope? {
-        var request = query(account)
-        request[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
+        guard let data = try? store.envelope() else { return nil }
         return try? JSONDecoder().decode(Envelope.self, from: data)
     }
 
     func enroll(_ key: SymmetricKey, completion: @escaping (Bool) -> Void) {
+        // The caller has just verified the master password. Resolve any
+        // legacy record before asking for a fingerprint or saving a new one.
+        // A missing legacy record must never roll back a verified enrollment.
+        cancel()
+        guard retireLegacyItem() else { completion(false); return }
         authenticate("Enable Touch ID for your Flapsy vault") { context -> Envelope? in
             let candidate = try Envelope(key: key, context: context)
             guard try candidate.open(context: context) == key else { return nil }
             return candidate
         } completion: { [weak self] candidate in
-            guard let self, let candidate, let data = try? JSONEncoder().encode(candidate) else {
-                completion(false)
-                return
-            }
-            let match = self.query(self.account)
-            let fields: [String: Any] = [kSecValueData as String: data]
-            var status = SecItemUpdate(match as CFDictionary, fields as CFDictionary)
-            if status == errSecItemNotFound {
-                status = SecItemAdd(match.merging(fields) { _, value in value } as CFDictionary, nil)
-            }
-            // Read back every field before retiring an older record. Do not
-            // report enrollment if the system only wrote a partial record.
-            guard status == errSecSuccess, let saved = self.envelope(),
-                  saved.deviceKey == candidate.deviceKey,
-                  saved.ephemeralPublicKey == candidate.ephemeralPublicKey,
-                  saved.sealedKey == candidate.sealedKey, self.retireLegacyItem() else {
+            guard let self, let candidate else { completion(false); return }
+            do {
+                try self.store.save(JSONEncoder().encode(candidate))
+                self.preferences.set(true, forKey: self.enabledKey)
+                completion(true)
+            } catch {
+                self.lastIssue = error as? QuickUnlockIssue ?? .verification
                 self.preferences.removeObject(forKey: self.enabledKey)
-                if status == errSecSuccess { _ = self.remove(self.account) }
                 completion(false)
-                return
             }
-            self.preferences.set(true, forKey: self.enabledKey)
-            completion(true)
         }
     }
 
@@ -131,15 +114,19 @@ final class KeychainService: QuickUnlocking {
     private func authenticate<T>(_ reason: String, perform: @escaping (LAContext) throws -> T?,
                                  completion: @escaping (T?) -> Void) {
         cancel()
-        guard available else { completion(nil); return }
+        lastIssue = nil
+        guard available else { lastIssue = .unavailable; completion(nil); return }
         let current = LAContext()
         current.localizedFallbackTitle = ""
         context = current
-        current.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] ok, _ in
+        current.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] ok, error in
             let result = ok ? (try? perform(current)) : nil
+            let code = (error as? LAError)?.code
+            let cancelled = code == .userCancel || code == .appCancel || code == .systemCancel
             DispatchQueue.main.async {
                 guard let self, self.context === current else { return }
                 self.cancel()
+                if result == nil { self.lastIssue = ok ? .hardware : (cancelled ? .cancelled : .authentication) }
                 completion(result)
             }
         }
@@ -150,20 +137,28 @@ final class KeychainService: QuickUnlocking {
         context = nil
     }
 
-    private func remove(_ name: String) -> Bool {
-        let status = SecItemDelete(query(name) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
     @discardableResult func retireLegacyItem() -> Bool {
         preferences.removeObject(forKey: "com.knox.biometricEnabled")
-        return remove(legacyAccount)
+        lastIssue = nil
+        do {
+            try store.retireLegacy()
+            return true
+        } catch {
+            lastIssue = error as? QuickUnlockIssue ?? .verification
+            return false
+        }
     }
 
     @discardableResult func disable() -> Bool {
         cancel()
         preferences.removeObject(forKey: enabledKey)
-        let removed = remove(account)
-        return retireLegacyItem() && removed
+        let legacyRemoved = retireLegacyItem()
+        do {
+            try store.removeCurrent()
+            return legacyRemoved
+        } catch {
+            lastIssue = error as? QuickUnlockIssue ?? .verification
+            return false
+        }
     }
 }

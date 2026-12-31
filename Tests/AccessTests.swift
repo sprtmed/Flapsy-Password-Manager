@@ -170,6 +170,36 @@ final class AccessTests: XCTestCase {
         XCTAssertTrue(f.model.isUnlocked)
     }
 
+    func testTouchIDFailureReportsTheReasonAndSettingRollsBackOnSaveFailure() async throws {
+        let f = try TestVault()
+        try await f.create()
+        f.quick.approve = false
+        f.quick.lastIssue = .legacy(-34018)
+        try await f.approve(.enroll)
+        XCTAssertTrue(f.model.securityNotice.contains("-34018"))
+        XCTAssertFalse(f.settings.biometricEnabled)
+        f.quick.approve = true
+        f.quick.lastIssue = nil
+        f.fault.filename = "vault.enc"
+        try await f.approve(.enroll)
+        XCTAssertFalse(f.settings.biometricEnabled)
+        XCTAssertFalse(f.model.isEnrollingTouchID)
+        XCTAssertNil(f.quick.key)
+        XCTAssertTrue(f.model.securityNotice.contains("disk space"))
+        f.fault.filename = nil
+        try await f.approve(.enroll)
+        XCTAssertTrue(f.settings.biometricEnabled)
+        XCTAssertTrue(f.model.securityNotice.isEmpty)
+        f.model.lock()
+        f.model.attemptBiometricUnlock()
+        XCTAssertTrue(f.model.isUnlocked)
+        f.model.disableBiometric()
+        f.model.lock()
+        try await f.unlock()
+        XCTAssertTrue(f.model.isUnlocked)
+        XCTAssertFalse(f.settings.biometricEnabled)
+    }
+
     func testEarlierFingerprintCompletionCannotReopenLockedVault() async throws {
         let f = try TestVault()
         try await f.create()

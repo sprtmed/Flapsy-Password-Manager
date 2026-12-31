@@ -313,6 +313,7 @@ final class VaultViewModel: ObservableObject {
 
     // MARK: - Biometric
     @Published var showBiometricPrompt: Bool = false
+    @Published var isEnrollingTouchID = false
     @Published var biometricFailed: Bool = false
     @Published var showEnableBiometricPrompt: Bool = false
 
@@ -677,6 +678,7 @@ final class VaultViewModel: ObservableObject {
         isUnlocked = false
         isLoading = false
         showBiometricPrompt = false
+        isEnrollingTouchID = false
         showEnableBiometricPrompt = false
         currentScreen = storage.vaultFileExists ? .lock : .setup
         currentPanel = .list

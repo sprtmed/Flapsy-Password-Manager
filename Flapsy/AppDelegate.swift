@@ -3,6 +3,7 @@ import SwiftUI
 import Combine
 import Carbon.HIToolbox
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var window: NSWindow!
@@ -36,12 +37,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupLocalKeyMonitor()
         registerGlobalHotKey()
         observeStateChanges()
-        updateCheckService.checkForUpdate()
+        updateCheckService.setAutomaticChecks(UpdateCheckService.isEnabled)
     }
 
     // MARK: - Observe ViewModel Changes
 
     private func observeStateChanges() {
+        // The saved preference is available before unlock. Don't replace it
+        // with the initial value of the as-yet unloaded vault settings.
+        settingsViewModel.$checkForUpdates.dropFirst()
+            .sink { [weak self] enabled in self?.updateCheckService.setAutomaticChecks(enabled) }
+            .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateCheckService.refreshIfDue() }
+            .store(in: &cancellables)
+
         // Update menu bar icon when settings change
         NotificationCenter.default.addObserver(
             self,
@@ -58,9 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
         .sink { [weak self] _ in self?.updateMenuBarIcon() }
         .store(in: &cancellables)
-        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
-            self?.updateMenuBarIcon()
-        }
+        NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateMenuBarIcon() }
+            .store(in: &cancellables)
 
         autoLockService.observeSystem { [weak self] in
             guard let self else { return }
@@ -186,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             // Capture the app the user came from before we activate ourselves
             let sourceApp = NSWorkspace.shared.frontmostApplication
+            updateCheckService.refreshIfDue()
 
             // Forget the previous site; it's re-detected below if the setting is on
             vaultViewModel.clearBrowserContext()
@@ -390,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Cleanup
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateCheckService.stop()
         // Flush and clear the session, including any clipboard entry we still own.
         vaultViewModel.lock()
 

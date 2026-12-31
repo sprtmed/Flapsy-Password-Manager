@@ -28,7 +28,7 @@ struct SettingsView: View {
                     rowDivider
                     keepWindowOpenSection
                     rowDivider
-                    updateCheckSection
+                    UpdateSettingsView()
                 }
 
                 settingsGroup("Security & Privacy") {
@@ -279,7 +279,10 @@ struct SettingsView: View {
                         .foregroundColor(theme.text)
                 }
                 Spacer()
-                if vault.canUseTouchID {
+                if vault.isEnrollingTouchID {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("Setting up Touch ID")
+                } else if vault.canUseTouchID {
                     FlapsyToggle(isOn: Binding(
                         get: { settings.biometricEnabled },
                         set: { newValue in
@@ -836,30 +839,6 @@ struct SettingsView: View {
         .padding(.vertical, 4)
     }
 
-    // MARK: - Update Check
-
-    private var updateCheckSection: some View {
-        VStack(spacing: 4) {
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 14))
-                        .foregroundColor(theme.accentBlueLt)
-                    Text("Check for Updates")
-                        .font(.ui(13))
-                        .foregroundColor(theme.text)
-                }
-                Spacer()
-                FlapsyToggle(isOn: $settings.checkForUpdates)
-            }
-            .padding(.vertical, 4)
-            Text("Checks GitHub for new releases on launch. No data is sent.")
-                .font(.ui(10))
-                .foregroundColor(theme.textFaint)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
     // MARK: - Backup Reminder
 
     private var backupReminder: some View {
@@ -1106,6 +1085,93 @@ struct SettingsView: View {
     }
 }
 
+struct UpdateSettingsView: View {
+    @EnvironmentObject var settings: SettingsViewModel
+    @EnvironmentObject var updateCheck: UpdateCheckService
+    @Environment(\.theme) var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 14))
+                    .foregroundColor(theme.accentBlueLt)
+                Text("Automatic Update Checks")
+                    .font(.ui(13))
+                    .foregroundColor(theme.text)
+                Spacer(minLength: 4)
+                FlapsyToggle(isOn: $settings.checkForUpdates)
+                    .accessibilityRepresentation {
+                        Toggle("Automatic Update Checks", isOn: $settings.checkForUpdates)
+                    }
+            }
+            Text(settings.checkForUpdates
+                 ? "Checks GitHub at launch, every six hours, and when you return after 15 minutes."
+                 : "Automatic checks are off. Use the button below for a one-time GitHub check.")
+                .font(.ui(11))
+                .foregroundColor(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(action: updateCheck.checkNow) {
+                HStack(spacing: 6) {
+                    if updateCheck.status == .checking {
+                        ProgressView().controlSize(.small)
+                        Text("Checking GitHub…")
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                        Text("Check for Updates Now")
+                    }
+                }
+                .font(.ui(12, weight: .semibold))
+                .foregroundColor(theme.accentInk)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(theme.accentBlueLt.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.hand)
+            .disabled(updateCheck.status == .checking)
+            .accessibilityIdentifier("check-for-updates-now")
+            feedback
+                .font(.ui(11, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
+            if let version = updateCheck.latestVersion {
+                Button {
+                    NSWorkspace.shared.open(UpdateCheckService.downloadURL)
+                } label: {
+                    Label("View v\(version) on GitHub", systemImage: "arrow.up.right.square")
+                        .font(.ui(12, weight: .semibold))
+                        .foregroundColor(theme.accentInk)
+                }
+                .buttonStyle(.hand)
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder private var feedback: some View {
+        switch updateCheck.status {
+        case .idle, .checking:
+            Text("Installed version \(updateCheck.currentVersion)")
+                .foregroundColor(theme.textSecondary)
+        case .upToDate:
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill").foregroundColor(theme.accentGreen)
+                Text("Flapsy v\(updateCheck.currentVersion) is up to date.").foregroundColor(theme.text)
+            }
+        case .available:
+            Text("Update available. Download and install it manually.")
+                .foregroundColor(theme.textSecondary)
+        case .failed:
+            Text("Couldn’t check GitHub. Check your connection and try again.")
+                .foregroundColor(theme.text)
+        case .limited(let until):
+            Text("GitHub limited requests. Try again after \(until.formatted(date: .abbreviated, time: .shortened)).")
+                .foregroundColor(theme.text)
+        }
+    }
+}
+
 /// Mirrors the running configuration. Hardware support alone does not mean
 /// Touch ID is enabled or a Secret Key is hardware-wrapped.
 struct SecuritySummaryView: View {
@@ -1129,7 +1195,7 @@ struct SecuritySummaryView: View {
                 securityRow("Secret Key", value: vault.secretStorageDescription)
                 securityRow("Export", value: "Master password")
                 securityRow("Breach check", value: settings.breachCheckEnabled ? "On" : "Off")
-                securityRow("Update checks", value: settings.checkForUpdates ? "On" : "Off")
+                securityRow("Update checks", value: settings.checkForUpdates ? "Automatic" : "Manual only")
                 securityRow("Network", value: settings.networkDescription)
 
                 Divider()

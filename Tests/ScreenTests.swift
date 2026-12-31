@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 
 /// Render just the test view. Never capture the desktop, launch the production
-/// delegate, or make a window visible. Attachments contain disposable data.
+/// delegate, or display a window to the user. Attachments contain disposable data.
 @MainActor
 final class ScreenTests: XCTestCase {
     func testEmergencyKitToLockAndRecoveryAtBothWindowSizes() async throws {
@@ -80,6 +80,82 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(view.frame.width, 288, accuracy: 1)
         XCTAssertGreaterThan(view.frame.height, 400)
         _ = try await capture(view, "security-compact")
+    }
+
+    func testUpdateSettingsInCompactLightAndDarkWindows() async throws {
+        _ = NSApplication.shared
+        let settings = SettingsViewModel(saveUpdatePreference: { _ in })
+        let releases = UpdateCheckTests.Feed()
+        let service = releases.service()
+        let current = #"{"tag_name":"v2.7.1","draft":false,"prerelease":false}"#
+        let next = releases.body
+        for (i, label) in ["updates-current", "updates-new", "updates-offline"].enumerated() {
+            settings.checkForUpdates = i != 2
+            let theme: FlapsyTheme = i == 1 ? .dark : .light
+            releases.body = i == 1 ? next : current
+            releases.offline = i == 2
+            service.checkNow()
+            try await eventually(timeout: 3) { service.status != .checking }
+            let root = UpdateSettingsView()
+                .environmentObject(settings)
+                .environmentObject(service)
+                .environment(\.theme, theme)
+                .environment(\.colorScheme, i == 1 ? .dark : .light)
+                .padding(.horizontal, 14)
+                .background(theme.cardBg)
+                .frame(width: 288)
+            let view = NSHostingView(rootView: root)
+            view.frame = NSRect(origin: .zero, size: view.fittingSize)
+            let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = view
+            defer { window.contentView = nil }
+            XCTAssertEqual(view.frame.width, 288, accuracy: 1)
+            XCTAssertGreaterThan(view.frame.height, 100)
+            XCTAssertLessThan(view.frame.height, 240)
+            _ = try await capture(view, label)
+        }
+    }
+
+    func testManualButtonWorksWithAutomaticChecksOff() async throws {
+        _ = NSApplication.shared
+        let settings = SettingsViewModel(saveUpdatePreference: { _ in })
+        settings.checkForUpdates = false
+        let feed = UpdateCheckTests.Feed()
+        let service = feed.service()
+        let view = NSHostingView(rootView: UpdateSettingsView()
+            .environmentObject(settings)
+            .environmentObject(service)
+            .background(FlapsyTheme.dark.cardBg)
+            .frame(width: 260))
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        // AppKit only delivers mouse events to an ordered window. Keep this
+        // one transparent, offscreen and behind the user's windows.
+        window.alphaValue = 0
+        window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        _ = try await capture(view, "updates-manual")
+        // Send a click to the center of the button in this test window only.
+        // Coordinates are in window points, measured from the compact layout.
+        // Nothing is sent to the desktop or to an application outside XCTest.
+        let point = NSPoint(x: view.bounds.midX, y: view.bounds.height - 90)
+        func click(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil,
+                                            eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        let down = try click(.leftMouseDown)
+        let up = try click(.leftMouseUp)
+        window.sendEvent(down)
+        window.sendEvent(up)
+        try await eventually(timeout: 3) { service.status == .available }
+        XCTAssertEqual(feed.calls.count, 1)
+        XCTAssertFalse(settings.checkForUpdates || service.automatic)
+        XCTAssertNil(service.timer)
     }
 
     private func secureFields(in view: NSView) -> [NSSecureTextField] {
